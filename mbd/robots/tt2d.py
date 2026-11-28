@@ -54,11 +54,17 @@ class TractorTrailer2d:
                  tractor_width=2.0, trailer_width=2.5, v_max=3.0, delta_max_deg=55.0,
                  d_thr_factor=1.0, k_switch=2.5, steering_weight=0.05, preference_penalty_weight=0.05,
                  heading_reward_weight=0.5, terminal_reward_threshold=10.0, terminal_reward_weight=1.0, ref_pos_weight=0.3, ref_theta1_weight=0.5, ref_theta2_weight=0.2,
-                 num_trailers: int = 1):
+                 num_trailers: int = 1, control_noise_std=0.2, state_noise_std=0.0):
         # Time parameters
         self.dt = dt
         self.H = H
         
+        # Std of Gaussian noise added to normalized actions in the real env.step (not in step_model)
+        self.control_noise_std = control_noise_std
+        # Std of Gaussian noise added to the state returned by the real env.step (not in step_model).
+        # Scalar, or per-dimension array matching the state (e.g. [m, m, rad, rad]).
+        self.state_noise_std = state_noise_std
+
         # scalability parameter
         self.num_trailers = int(num_trailers)
         
@@ -299,14 +305,20 @@ class TractorTrailer2d:
     
     @partial(jax.jit, static_argnums=(0, 4))
     def step(self, state: State, action: jax.Array, rng: jax.Array, visualization_mode=None) -> State:
-        """Run one real environment step, applying fresh control noise.
+        """Run one real environment step, applying fresh control and state noise.
 
         Args:
-            rng: PRNG key used to sample the control noise (required).
+            rng: PRNG key used to sample the control and state noise (required).
             visualization_mode: optional static override; defaults to self.visualization_mode.
         """
-        action = action + 0.2 * random.normal(rng, action.shape)
-        return self._step_internal(state, action, self.visualization)
+        if visualization_mode is None:
+            visualization_mode = self.visualization_mode
+        rng_u, rng_x = random.split(rng)
+        action = action + self.control_noise_std * random.normal(rng_u, action.shape)
+        next_state = self._step_internal(state, action, visualization_mode)
+        q = next_state.pipeline_state
+        q_noisy = q + jnp.asarray(self.state_noise_std) * random.normal(rng_x, q.shape)
+        return next_state.replace(pipeline_state=q_noisy, obs=q_noisy)
 
     @partial(jax.jit, static_argnums=(0, 3))  # visualization_mode is static argument 3
     def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:

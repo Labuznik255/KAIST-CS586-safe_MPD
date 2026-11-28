@@ -44,6 +44,8 @@ def get_env(
     a_max=2.0,
     omega_max=1.0,
     num_trailers: int = 1,
+    control_noise_std=0.2,
+    state_noise_std=0.0,
 ):
     if env_name == "tt2d":
         if num_trailers == 0:
@@ -84,6 +86,8 @@ def get_env(
                 ref_pos_weight=ref_pos_weight,
                 ref_theta1_weight=ref_theta1_weight,
                 ref_theta2_weight=ref_theta2_weight,
+                control_noise_std=control_noise_std,
+                state_noise_std=state_noise_std,
             )
         if num_trailers >= 2:
             return NTrailer2d(
@@ -124,6 +128,8 @@ def get_env(
                 ref_pos_weight=ref_pos_weight,
                 ref_theta1_weight=ref_theta1_weight,
                 ref_theta2_weight=ref_theta2_weight,
+                control_noise_std=control_noise_std,
+                state_noise_std=state_noise_std,
             )
         # default single-trailer
         return TractorTrailer2d(
@@ -163,6 +169,8 @@ def get_env(
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,
+            control_noise_std=control_noise_std,
+            state_noise_std=state_noise_std,
         )
     elif env_name == "n_trailer2d":
         return NTrailer2d(
@@ -203,6 +211,8 @@ def get_env(
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,
+            control_noise_std=control_noise_std,
+            state_noise_std=state_noise_std,
         )
     elif env_name == "acc_tt2d":
         return AccTractorTrailer2d(
@@ -242,6 +252,8 @@ def get_env(
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,
+            control_noise_std=control_noise_std,
+            state_noise_std=state_noise_std,
             a_max=a_max,
             omega_max=omega_max,
         )
@@ -283,6 +295,8 @@ def get_env(
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,  # Will be ignored by bicycle model
+            control_noise_std=control_noise_std,
+            state_noise_std=state_noise_std,
         )
     else:
         raise ValueError(f"Unknown environment: {env_name}")
