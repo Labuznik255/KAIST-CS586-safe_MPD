@@ -1,5 +1,6 @@
 import jax
 from jax import numpy as jnp
+from jax import random
 from flax import struct
 from functools import partial
 import matplotlib.pyplot as plt
@@ -164,8 +165,6 @@ class TractorTrailer2d:
         if hasattr(self.env, 'print_parking_layout'):
             self.env.print_parking_layout()
         
-        
-        
 
     def set_init_pos(self, x=None, y=None, dx=None, dy=None, theta1=0.0, theta2=0.0):
         """
@@ -292,12 +291,23 @@ class TractorTrailer2d:
         )
         
         return jnp.array([px_dot, py_dot, theta1_dot, theta2_dot])
-    
+
     @partial(jax.jit, static_argnums=(0,))
-    def step(self, state: State, action: jax.Array) -> State:
+    def step_model(self, state: State, action: jax.Array) -> State:
         """Run one timestep of the environment's dynamics."""
         return self._step_internal(state, action, self.visualization_mode)
     
+    @partial(jax.jit, static_argnums=(0, 4))
+    def step(self, state: State, action: jax.Array, rng: jax.Array, visualization_mode=None) -> State:
+        """Run one real environment step, applying fresh control noise.
+
+        Args:
+            rng: PRNG key used to sample the control noise (required).
+            visualization_mode: optional static override; defaults to self.visualization_mode.
+        """
+        action = action + 0.2 * random.normal(rng, action.shape)
+        return self._step_internal(state, action, self.visualization)
+
     @partial(jax.jit, static_argnums=(0, 3))  # visualization_mode is static argument 3
     def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:
         """Internal step function with explicit visualization_mode parameter."""

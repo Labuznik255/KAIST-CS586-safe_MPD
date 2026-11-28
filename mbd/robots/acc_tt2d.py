@@ -114,11 +114,6 @@ class AccTractorTrailer2d(TractorTrailer2d):
         delta_dot = omega
         
         return jnp.array([px_dot, py_dot, theta1_dot, theta2_dot, v_dot, delta_dot])
-
-    @partial(jax.jit, static_argnums=(0,))
-    def step(self, state: State, action: jax.Array) -> State:
-        """Run one timestep of the environment's dynamics."""
-        return self._step_internal(state, action, self.visualization_mode)
     
     @partial(jax.jit, static_argnums=(0, 3))  # visualization_mode is static argument 3
     def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:

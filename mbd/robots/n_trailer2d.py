@@ -116,11 +116,6 @@ class NTrailer2d(TractorTrailer2d):
         theta0_g, theta_first_g = self.xg[2], self.xg[3]
         extra = jnp.full((self.num_trailers - 1,), theta_first_g)
         self.xg = jnp.concatenate([self.xg[:3], jnp.concatenate([jnp.array([theta_first_g]), extra])])
-
-    @partial(jax.jit, static_argnums=(0,))
-    def step(self, state: State, action: jax.Array) -> State:
-        """Run one timestep of the environment's dynamics."""
-        return self._step_internal(state, action, self.visualization_mode)
     
     @partial(jax.jit, static_argnums=(0, 3))
     def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:

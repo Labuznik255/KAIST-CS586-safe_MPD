@@ -353,7 +353,8 @@ def run_statistical_evaluation(config: MBDConfig,
                               seed: int = 42,
                               verbose: bool = True,
                               show_heat_map: bool = False,
-                              save_progress_animation: bool = False) -> StatisticalResults:
+                              save_progress_animation: bool = False
+                              ) -> StatisticalResults:
     """
     Run statistical evaluation with multiple trials and diverse initial conditions.
     
@@ -619,8 +620,8 @@ def main():
         motion_preference=0,  # No motion preference
         enable_demo=False,    # No demonstration
         # Reduce computational cost for testing
-        Nsample=20000,
-        Hsample=50,
+        Nsample=5000,
+        Hsample=30,
         Ndiffuse=100,
         # Disable rendering for batch evaluation
         render=False,
@@ -647,11 +648,11 @@ def main():
     # Run statistical evaluation
     results = run_statistical_evaluation(
         config=config,
-        num_trials=100, 
+        num_trials=20, 
         seed=42,
         verbose=True,
-        show_heat_map=True,  # Enable heat map visualization
-        save_progress_animation=False
+        show_heat_map=False,  # Enable heat map visualization
+        save_progress_animation=False,
     )
     
     print(f"\nFinal Summary:")

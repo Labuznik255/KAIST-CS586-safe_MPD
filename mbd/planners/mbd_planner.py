@@ -237,13 +237,16 @@ def run_diffusion(args=None, env=None):
     
     if cache_key in _jit_function_cache:
         logging.debug(f"Using cached environment JIT functions")
-        step_env_jit, rollout_us_jit, rollout_us_with_terminal_jit = _jit_function_cache[cache_key]
+        step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit = _jit_function_cache[cache_key]
     else:
         logging.info(f"Creating new environment JIT functions")
-        step_env_jit = jax.jit(env.step)
+        # Diffusion rollouts use the (noise-free) model dynamics
+        step_env_jit = jax.jit(env.step_model)
+        # Real execution uses the noisy env.step; arg 3 (visualization_mode) is static
+        step_env_real_jit = jax.jit(env.step, static_argnums=(3,))
         rollout_us_jit = jax.jit(partial(rollout_us, step_env_jit))
         rollout_us_with_terminal_jit = jax.jit(partial(rollout_us_with_terminal, step_env_jit, env))
-        _jit_function_cache[cache_key] = (step_env_jit, rollout_us_jit, rollout_us_with_terminal_jit)
+        _jit_function_cache[cache_key] = (step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit)
     
     # NOTE: a, b = jax.random.split(b) is a standard way to use random. always use a as random variable, not b. 
     rng, rng_reset = jax.random.split(rng)  # NOTE: rng_reset should never be changed.
@@ -534,32 +537,25 @@ def run_diffusion(args=None, env=None):
     if args.enable_guidance and hasattr(env, 'visualization_mode'):
         logging.debug("Computing guided trajectory with visualization_mode=True...")
         
-        # Use explicit visualization_mode parameter instead of trying to force recompilation
-        def step_with_guided_mode(state, action):
-            return env._step_internal(state, action, True)  # visualization_mode=True
-        
-        step_env_jit_final_rollout = jax.jit(step_with_guided_mode)
-        
-        # Warm up the guided step function
-        dummy_state = state_init
-        dummy_action = jnp.zeros(env.action_size)
-        _ = step_env_jit_final_rollout(dummy_state, dummy_action)
-        
-        logging.debug("Guided step function with explicit visualization_mode compiled")
+        final_rollout_vis_mode = True  # Real (noisy) step with explicit visualization_mode=True
     else:
-        step_env_jit_final_rollout = step_env_jit  # Use original if no visualization_mode
-    
+        final_rollout_vis_mode = None  # Real (noisy) step with env's default visualization_mode
+
+    # One noise key per real execution step (shared with the unguided comparison below)
+    rng, rng_exec = jax.random.split(rng)
+    exec_keys = jax.random.split(rng_exec, Y0.shape[0])
+
     state = state_init
-    
+
     #print(state.pipeline_state)
-    
-    # Process trajectory states using pre-allocated arrays and guided step function
+
+    # Process trajectory states using pre-allocated arrays and the real (noisy) step function
     for t in range(Y0.shape[0]):
         action_raw = Y0[t]
         # Create a fresh array to avoid JAX type inconsistencies from array slicing
         action = jnp.array(action_raw)
-        
-        state = step_env_jit_final_rollout(state, action) 
+
+        state = step_env_real_jit(state, action, exec_keys[t], final_rollout_vis_mode)
         # Use index assignment instead of concatenation to avoid recompilation
         xs = xs.at[t + 1].set(state.pipeline_state)
     
@@ -591,7 +587,7 @@ def run_diffusion(args=None, env=None):
         dummy_state = state_init
         dummy_action = jnp.zeros(env.action_size)
         _ = step_env_jit(dummy_state, dummy_action)
-        
+
         # Compute unguided trajectory using the same action sequence
         xs_unguided = jnp.zeros((trajectory_length, state_init.pipeline_state.shape[0]))
         xs_unguided = xs_unguided.at[0].set(state_init.pipeline_state)  # Set initial state
@@ -603,7 +599,7 @@ def run_diffusion(args=None, env=None):
             action_raw = Y0[t]
             action = jnp.array(action_raw)
             
-            state_unguided = step_env_jit(state_unguided, action)
+            state_unguided = step_env_real_jit(state_unguided, action, exec_keys[t], False)
             xs_unguided = xs_unguided.at[t + 1].set(state_unguided.pipeline_state)
         
         unguided_trajectory_states = xs_unguided
