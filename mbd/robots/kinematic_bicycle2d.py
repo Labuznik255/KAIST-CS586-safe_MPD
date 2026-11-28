@@ -256,7 +256,8 @@ class KinematicBicycle2d(TractorTrailer2d):
         reward = jnp.where(has_preference, reward - preference_penalty, reward)
         # NOTE: since apply fallback for all time steps drop the sample efficiency too much, we allow shielded 
         return state.replace(pipeline_state=q_final, obs=q_final, reward=reward, done=0.0,
-                              applied_action=applied_action, in_backup_mode=backup_active_prev)
+                              applied_action=applied_action, in_backup_mode=backup_active_prev,
+                             collision=jnp.asarray(obstacle_collision))
     
     @partial(jax.jit, static_argnums=(0,))
     def get_trailer_back_position(self, x):

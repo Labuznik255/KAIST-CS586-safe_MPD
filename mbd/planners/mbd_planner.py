@@ -12,6 +12,7 @@ import mbd
 from mbd.utils import (
     rollout_us, 
     rollout_us_with_terminal,
+    rollout_us_collision,
     create_animation, 
     create_denoising_animation
 )
@@ -72,6 +73,11 @@ class MBDConfig:
     enable_shielded_rollout_hitch: bool = True  # whether to use shielded rollout for hitch violation
     enable_projection: bool = False  # whether to use projection to safe set
     enable_guidance: bool = False  # whether to use gradient descent guidance for safety
+    # robust shielding: estimate each candidate's collision probability from noisy copies of it
+    enable_robust_shielding: bool = False
+    robust_num_noise: int = 8  # noisy copies rolled out per candidate Y0
+    robust_noise_std: float = 0.1  # std of the action noise for the copies (normalized action units)
+    robust_collision_threshold: float = 0.2  # discard a candidate if its collision ratio is above this
     # physical parameters
     l1: float = 3.23  # tractor wheelbase
     l2: float = 2.9   # trailer length
@@ -148,6 +154,10 @@ def dict_to_config_obj(config_dict):
         enable_shielded_rollout_hitch=bool(config_dict.get("enable_shielded_rollout_hitch", True)),
         enable_projection=bool(config_dict.get("enable_projection", False)),
         enable_guidance=bool(config_dict.get("enable_guidance", False)),
+        enable_robust_shielding=bool(config_dict.get("enable_robust_shielding", False)),
+        robust_num_noise=int(config_dict.get("robust_num_noise", 8)),
+        robust_noise_std=float(config_dict.get("robust_noise_std", 0.1)),
+        robust_collision_threshold=float(config_dict.get("robust_collision_threshold", 0.2)),
         reward_threshold=float(config_dict.get("reward_threshold", 25.0)),
         ref_reward_threshold=float(config_dict.get("ref_reward_threshold", 5.0)),
         max_w_theta=float(config_dict.get("max_w_theta", 0.75)),
@@ -237,7 +247,7 @@ def run_diffusion(args=None, env=None):
     
     if cache_key in _jit_function_cache:
         logging.debug(f"Using cached environment JIT functions")
-        step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit = _jit_function_cache[cache_key]
+        step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit, rollout_collision_jit = _jit_function_cache[cache_key]
     else:
         logging.info(f"Creating new environment JIT functions")
         # Diffusion rollouts use the (noise-free) model dynamics
@@ -246,7 +256,8 @@ def run_diffusion(args=None, env=None):
         step_env_real_jit = jax.jit(env.step, static_argnums=(3,))
         rollout_us_jit = jax.jit(partial(rollout_us, step_env_jit))
         rollout_us_with_terminal_jit = jax.jit(partial(rollout_us_with_terminal, step_env_jit, env))
-        _jit_function_cache[cache_key] = (step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit)
+        rollout_collision_jit = jax.jit(partial(rollout_us_collision, step_env_jit))  # robust shielding
+        _jit_function_cache[cache_key] = (step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit, rollout_collision_jit)
     
     # NOTE: a, b = jax.random.split(b) is a standard way to use random. always use a as random variable, not b. 
     rng, rng_reset = jax.random.split(rng)  # NOTE: rng_reset should never be changed.
@@ -353,12 +364,16 @@ def run_diffusion(args=None, env=None):
             Args:
                 carry: (i, rng, Ybar_i) tuple
                 state_init: Initial state for rollouts (traced argument)
-                config_params_tuple: Tuple of (motion_preference, temp_sample, enable_demo, Nsample, Hsample, Nu)
+                config_params_tuple: Tuple of (motion_preference, temp_sample, enable_demo, Nsample, Hsample, Nu,
+                                     enable_robust_shielding, robust_num_noise, robust_noise_std,
+                                     robust_collision_threshold)
             """
             i, rng, Ybar_i = carry
             
             # Extract config parameters from tuple
-            motion_preference, temp_sample, enable_demo, Nsample, Hsample, Nu = config_params_tuple
+            (motion_preference, temp_sample, enable_demo, Nsample, Hsample, Nu,
+             enable_robust_shielding, robust_num_noise, robust_noise_std,
+             robust_collision_threshold) = config_params_tuple
             
             Yi = Ybar_i * jnp.sqrt(alphas_bar[i])
 
@@ -420,6 +435,22 @@ def run_diffusion(args=None, env=None):
                 logp0 = jnp.where(demo_mask, logpdemo, logp0)
                 #logp0 = (logp0 - logp0.mean()) / logp0.std() / temp_sample # FIXME: I commented it out since I don't know why this is necessary.
 
+            # Robust shielding: instead of relying only on the shield's per-step check,
+            # estimate how likely each candidate is to collide under action noise and
+            # discard the risky ones.
+            if enable_robust_shielding:
+                rng, robust_rng = jax.random.split(rng)
+                eps_robust = jax.random.normal(robust_rng, (Nsample, robust_num_noise, Hsample, Nu))
+                Y0s_noised = jnp.clip(Y0s[:, None] + robust_noise_std * eps_robust, -1.0, 1.0)
+                # Roll out all Nsample * robust_num_noise copies at once
+                collided = jax.vmap(rollout_collision_jit, in_axes=(None, 0))(
+                    state_init, Y0s_noised.reshape(Nsample * robust_num_noise, Hsample, Nu))
+                collision_ratio = collided.reshape(Nsample, robust_num_noise).mean(axis=1)  # (Nsample,)
+                discard = collision_ratio > robust_collision_threshold
+                # Never discard every candidate: if all exceed the threshold, keep the least risky ones
+                discard = jnp.where(jnp.all(discard), collision_ratio > collision_ratio.min(), discard)
+                logp0 = jnp.where(discard, -jnp.inf, logp0)  # zero softmax weight
+
             weights = jax.nn.softmax(logp0)
             Ybar = jnp.einsum("n,nij->ij", weights, Y0s_effective)  # NOTE: update only with reward
 
@@ -446,7 +477,11 @@ def run_diffusion(args=None, env=None):
         args.enable_demo,
         args.Nsample,
         args.Hsample,
-        Nu
+        Nu,
+        args.enable_robust_shielding,
+        args.robust_num_noise,
+        args.robust_noise_std,
+        args.robust_collision_threshold,
     )
     
     logging.debug(f"    warmup_carry shapes: i={warmup_i}, rng.shape={rng.shape}, YN.shape={YN.shape}")
@@ -492,7 +527,11 @@ def run_diffusion(args=None, env=None):
             args.enable_demo,
             args.Nsample,
             args.Hsample,
-            Nu
+            Nu,
+            args.enable_robust_shielding,
+            args.robust_num_noise,
+            args.robust_noise_std,
+            args.robust_collision_threshold,
         )
         
         with tqdm(range(args.Ndiffuse - 1, 0, -1), desc="Diffusing") as pbar:

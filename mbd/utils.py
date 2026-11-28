@@ -33,6 +33,16 @@ def rollout_us(step_env, state, us):
     final_state, (rew_seq, pipeline_state_seq, applied_action_seq) = jax.lax.scan(step, state_init, us) # NOTE: returns stack of (rew, pipeline_state, applied_action). _ is the final carry, which is final state in this case
     return rew_seq, pipeline_state_seq, applied_action_seq
 
+def rollout_us_collision(step_env, state, us):
+    """Roll out an action sequence and return True if any step hit an obstacle (state.collision)."""
+    def step(state, u):
+        state = step_env(state, u)
+        return state, state.collision
+    zero_u = jnp.zeros_like(us[0]) if us.shape[0] > 0 else jnp.zeros((2,))
+    state_init = step_env(state, zero_u)  # warm-initialize carry dtypes, same as rollout_us
+    _, collision_seq = jax.lax.scan(step, state_init, us)
+    return jnp.any(collision_seq)
+
 def rollout_us_with_terminal(step_env, env, state, us):
     """Rollout with terminal reward computed separately from stage rewards"""
     def step(state, u):
