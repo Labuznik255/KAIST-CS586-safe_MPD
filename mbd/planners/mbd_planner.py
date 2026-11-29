@@ -122,6 +122,11 @@ class MBDConfig:
     # scalability: number of trailers (0=bicycle, 1=single trailer (default), >1 n-trailer simplified cost)
     num_trailers: int =1
 
+    # noise levels
+    state_noise_std: float = 0.1
+    control_noise_std: float = 0.1
+
+    # 
 
 def dict_to_config_obj(config_dict):
     """
@@ -193,6 +198,8 @@ def dict_to_config_obj(config_dict):
         show_animation=bool(config_dict["show_animation"]),
         save_denoising_animation=bool(config_dict["save_denoising_animation"]),
         dt=float(config_dict["dt"]),
+        state_noise_std=float(config_dict.get("state_noise_std", 0.0)),
+        control_noise_std=float(config_dict.get("control_noise_std", 0.0)),
     )
 
 
@@ -962,7 +969,9 @@ if __name__ == "__main__":
         ref_pos_weight=config.ref_pos_weight,
         ref_theta1_weight=config.ref_theta1_weight,
         ref_theta2_weight=config.ref_theta2_weight,
-        num_trailers=config.num_trailers
+        num_trailers=config.num_trailers,
+        state_noise_std=config.state_noise_std,
+        control_noise_std=config.control_noise_std,
     )
     
     # Set initial position using geometric parameters relative to parking lot

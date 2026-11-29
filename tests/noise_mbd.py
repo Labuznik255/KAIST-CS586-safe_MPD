@@ -290,38 +290,6 @@ def plot_success_vs_sigma(results: List[NoiseLevelResult],
         plt.show()
     return fig
 
-
-def default_config() -> MBDConfig:
-    """Same planner settings as stat_mbd.main()."""
-    return MBDConfig(
-        env_name="tt2d",
-        case="parking",
-        motion_preference=0,
-        enable_demo=False,
-        Nsample=5000,
-        Hsample=30,
-        Ndiffuse=100,
-        render=False,
-        save_animation=False,
-        show_animation=False,
-        save_denoising_animation=False,
-        verbose=False,
-        enable_shielded_rollout_collision=True,
-        enable_shielded_rollout_hitch=True,
-        enable_projection=False,
-        enable_guidance=False,
-        terminal_reward_weight=5.0,
-        terminal_reward_threshold=20.0,
-        temp_sample=0.00001,
-        steering_weight=0.01,
-        reward_threshold=50.0,
-        k_switch=3.0,
-        hitch_angle_weight=0.01,
-        d_thr_factor=1.0,
-        num_trailers=1,
-    )
-
-
 def main():
     parser = argparse.ArgumentParser(description="Success rate of the MBD planner vs control and state noise")
     parser.add_argument("--control-range", type=float, nargs=3, metavar=("START", "STOP", "NUM"),
@@ -363,7 +331,7 @@ def main():
         print(f"Grid: {len(control_sigmas)} x {len(state_sigmas)} = "
               f"{len(control_sigmas) * len(state_sigmas)} points x {args.trials} trials")
 
-        config = default_config()
+        config = MBDConfig()
         results = run_noise_sweep(config, control_sigmas, state_sigmas,
                                   args.trials, args.seed, args.goal_threshold,
                                   verbose=not args.quiet)
