@@ -786,49 +786,40 @@ def run_diffusion(args=None, env=None, state_init=None):
     return rew_final, Y0, trajectory_states, timing_info
 
 
-def goal_position_error(env, q):
-    """Distance to the goal: the better of the tractor position and the trailer back (as in tests/stat_mbd.py)."""
-    q4 = q[:4]
-    goal = env.xg[:2]
-    tractor_err = jnp.linalg.norm(q4[:2] - goal)
-    trailer_err = jnp.linalg.norm(env.get_trailer_back_position(q4)[:2] - goal)
-    return float(jnp.minimum(tractor_err, trailer_err))
-
-
-def run_closed_loop(args=None, env=None, n_exec=5, max_replans=50, goal_tol=1.0):
+def run_closed_loop(args=None, env=None, n_exec=5, total_steps=None):
     """
-    Receding-horizon (closed-loop) control with the diffusion planner.
+    Receding-horizon (closed-loop) control with the diffusion planner, on the same
+    step budget as open-loop run_diffusion.
 
-    Repeats: plan a full Hsample-step action sequence from the current state with
-    run_diffusion (model dynamics, env.step_model), execute only its first n_exec
-    actions on the real system (env.step, with control/state noise), then replan from
-    the state actually reached. Stops when the goal is reached or after max_replans plans.
+    Open loop executes one Hsample-step plan. Closed loop executes the same number of
+    steps (total_steps, default Hsample) in chunks: plan an Hsample-step sequence from
+    the current state with run_diffusion (model dynamics, env.step_model), execute its
+    first n_exec actions on the real system (env.step, with control/state noise), replan
+    from the state actually reached, ... i.e. ceil(total_steps / n_exec) plans.
+    There is no early stop at the goal, so success is judged exactly like open loop
+    (e.g. tests/stat_mbd.evaluate_trial_result on the returned trajectory).
 
     Args:
         args: MBDConfig (or dict) for the planner. Hsample is the planning horizon.
         env: Environment (env.x0 is the start, env.xg the goal).
-        n_exec: actions executed per plan (1 <= n_exec <= Hsample).
-        max_replans: maximum number of diffusion runs.
-        goal_tol: position error [m] at which the goal counts as reached
-                  (see goal_position_error).
+        n_exec: actions executed per plan (chunk size), 1 <= n_exec <= Hsample.
+                n_exec = Hsample with total_steps = Hsample is open loop.
+        total_steps: executed steps in total. Default: args.Hsample (same as open loop).
 
-    Returns:
-        dict with
-          states:        (T+1, Nx) executed state trajectory, starting at env.x0
-          actions:       (T, Nu) executed actions (the planner's commands, before noise)
-          plan_starts:   list of step indices where a new plan began
-          reached_goal:  bool
-          final_error:   goal position error of the last state [m]
-          num_replans:   number of diffusion runs
-          collision:     True if any executed step hit an obstacle
-          diffusion_time: total pure diffusion time [s]
-          total_time:    wall time of the whole loop [s]
+    Returns (same layout as run_diffusion):
+        rew_final: model reward (mean stage + terminal) of the executed command sequence from env.x0
+        Y0: (total_steps, Nu) executed commands (the planner's actions, before control noise)
+        trajectory_states: (total_steps + 1, Nx) executed state trajectory, starting at env.x0
+        timing_info: dict with pure_diffusion_time and total_time (summed over plans),
+                     num_replans, plan_starts (step index of each plan), collision
     """
     if isinstance(args, dict):
         args = dict_to_config_obj(args)
     elif args is None:
         raise ValueError("args parameter is required and cannot be None")
     assert 1 <= n_exec <= args.Hsample, "n_exec must be between 1 and Hsample"
+    total_steps = args.Hsample if total_steps is None else int(total_steps)
+    num_plans = -(-total_steps // n_exec)  # ceil
 
     from dataclasses import replace
     # Plans are internal: no per-plan rendering or animations
@@ -839,70 +830,66 @@ def run_closed_loop(args=None, env=None, n_exec=5, max_replans=50, goal_tol=1.0)
     rng = jax.random.PRNGKey(args.seed)
     rng, rng_reset = jax.random.split(rng)
     state = env.reset(rng_reset)
+    state_start = state
 
     states = [state.pipeline_state]
     actions = []
     plan_starts = []
     collision = False
     diffusion_time = 0.0
-    reached_goal = goal_position_error(env, state.pipeline_state) <= goal_tol
-    num_replans = 0
-    step_env_real_jit = None
 
-    while not reached_goal and num_replans < max_replans:
+    for k in range(num_plans):
         # Plan from the current (real) state; a fresh seed per plan
-        _, Y0, _, timing = run_diffusion(args=replace(plan_args, seed=args.seed + 1 + num_replans),
+        _, Y0, _, timing = run_diffusion(args=replace(plan_args, seed=args.seed + 1 + k),
                                          env=env, state_init=state)
-        num_replans += 1
         diffusion_time += timing['pure_diffusion_time']
         plan_starts.append(len(actions))
 
-        if step_env_real_jit is None:
-            # run_diffusion has compiled and cached the real (noisy) step
-            step_env_real_jit = _jit_function_cache[f"{type(env).__name__}_env_funcs"][1]
+        # Real (noisy) step and model rollout, compiled and cached by run_diffusion
+        # (re-read every plan: run_diffusion clears the cache when guidance is on)
+        env_funcs = _jit_function_cache.get(f"{type(env).__name__}_env_funcs")
+        step_env_real_jit = env_funcs[1] if env_funcs else jax.jit(env.step, static_argnums=(3,))
 
-        # Execute the first n_exec actions on the real system
-        for t in range(n_exec):
+        # Execute the first n_exec actions (fewer on the last plan) on the real system
+        for t in range(min(n_exec, total_steps - len(actions))):
             rng, rng_step = jax.random.split(rng)
             action = jnp.array(Y0[t])
             state = step_env_real_jit(state, action, rng_step, None)
             states.append(state.pipeline_state)
             actions.append(action)
             collision = collision or bool(state.collision)
-            if goal_position_error(env, state.pipeline_state) <= goal_tol:
-                reached_goal = True
-                break
 
-        logging.info(f"[closed loop] plan {num_replans}/{max_replans}: "
-                     f"goal error {goal_position_error(env, state.pipeline_state):.2f} m"
-                     f"{' (goal reached)' if reached_goal else ''}")
+        logging.debug(f"[closed loop] plan {k + 1}/{num_plans} done, {len(actions)}/{total_steps} steps executed")
 
-    result = {
-        "states": jnp.stack(states),
-        "actions": jnp.stack(actions) if actions else jnp.zeros((0, env.action_size)),
-        "plan_starts": plan_starts,
-        "reached_goal": bool(reached_goal),
-        "final_error": goal_position_error(env, state.pipeline_state),
-        "num_replans": num_replans,
-        "collision": collision,
-        "diffusion_time": diffusion_time,
+    trajectory_states = jnp.stack(states)
+    Y0_exec = jnp.stack(actions)
+
+    env_funcs = _jit_function_cache.get(f"{type(env).__name__}_env_funcs")
+    rollout_terminal = (env_funcs[3] if env_funcs
+                        else jax.jit(partial(rollout_us_with_terminal, jax.jit(env.step_model), env)))
+    rew_final, _, _ = rollout_terminal(state_start, Y0_exec)
+
+    timing_info = {
+        "pure_diffusion_time": diffusion_time,
         "total_time": time.time() - loop_start,
+        "num_replans": num_plans,
+        "plan_starts": plan_starts,
+        "collision": collision,
     }
 
     if args.render:
         fig, ax = plt.subplots(1, 1, figsize=(10, 8))
-        env.render(ax, result["states"])
-        starts = result["states"][jnp.array(plan_starts)] if plan_starts else result["states"][:0]
+        env.render(ax, trajectory_states)
+        starts = trajectory_states[jnp.array(plan_starts)]
         ax.scatter(starts[:, 0], starts[:, 1], c="k", s=20, zorder=5, label="replan points")
-        ax.set_title(f"Closed loop: {'goal reached' if reached_goal else 'goal not reached'} "
-                     f"after {num_replans} plans, n_exec={n_exec}")
+        ax.set_title(f"Closed loop: {num_plans} plans x {n_exec} steps ({total_steps} steps)")
         ax.legend(loc="upper right")
         path = os.path.join(mbd.__path__[0], "..", "results", args.env_name)
         os.makedirs(path, exist_ok=True)
         plt.savefig(os.path.join(path, "closed_loop.png"), dpi=150)
         logging.info(f"Closed-loop plot saved to {os.path.join(path, 'closed_loop.png')}")
 
-    return result
+    return rew_final, Y0_exec, trajectory_states, timing_info
 
 
 
