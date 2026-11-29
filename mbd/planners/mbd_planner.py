@@ -119,17 +119,17 @@ class MBDConfig:
     num_trailers: int =1
 
     # robust shielding: estimate each candidate's collision probability from noisy copies of it
-    enable_robust_shielding: bool = False
-    robust_num_noise: int = 10  # noisy copies rolled out per candidate Y0
+    enable_robust_shielding: bool = True
+    robust_num_noise: int = 20  # noisy copies rolled out per candidate Y0
     robust_noise_std: float = 0.1  # std of the action noise for the copies (normalized action units)
     robust_collision_threshold: float = 0.2  # discard a candidate if its collision ratio is above this
 
     # noise levels
     state_noise_std: float = 0.0 # 0.05
-    control_noise_std: float = 0.005 # 0.02
+    control_noise_std: float = 0.05 # 0.02
 
     # closed loop
-    closed_loop: bool = False
+    closed_loop: bool = True
     n_exec: int = 5 # number of steps executed for each diffusion
 
 def dict_to_config_obj(config_dict):

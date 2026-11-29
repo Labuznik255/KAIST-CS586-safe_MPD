@@ -317,7 +317,7 @@ class TractorTrailer2d:
         if visualization_mode is None:
             visualization_mode = self.visualization_mode
         rng_u, rng_x = random.split(rng)
-        action = action + self.control_noise_std * random.normal(rng_u, (2,)) * jnp.asarray([1.0, 0.0]) + jnp.asarray([0.0, 0.1])
+        action = action + self.control_noise_std * random.normal(rng_u, (2,))
         action = jnp.clip(action, -1., 1.)
         # Real system: no shield (shielding is a planning-time tool applied in step_model only)
         next_state = self._step_internal(state, action, visualization_mode, False)
