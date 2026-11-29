@@ -117,8 +117,8 @@ class NTrailer2d(TractorTrailer2d):
         extra = jnp.full((self.num_trailers - 1,), theta_first_g)
         self.xg = jnp.concatenate([self.xg[:3], jnp.concatenate([jnp.array([theta_first_g]), extra])])
     
-    @partial(jax.jit, static_argnums=(0, 3))
-    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:
+    @partial(jax.jit, static_argnums=(0, 3, 4))
+    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool, shielded: bool = True) -> State:
         action = jnp.clip(action, -1.0, 1.0)
         backup_active_prev = state.in_backup_mode
         u_backup_norm = jnp.array([0.0, 0.0])
@@ -138,7 +138,7 @@ class NTrailer2d(TractorTrailer2d):
             backup_active_next = backup_active_prev
         else:
             q_proposed = euler(self.n_trailer_dynamics, q, u_scaled, self.dt)
-            use_shielded_rollout = self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch
+            use_shielded_rollout = shielded and (self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch)
             def use_shielded(args):
                 q_prop, = args
                 return self._step_with_shielded_rollout((q, q_prop))
@@ -149,7 +149,7 @@ class NTrailer2d(TractorTrailer2d):
             q_reward = q_final
             should_fallback = (self.enable_shielded_rollout_collision & obstacle_collision) | \
                               (self.enable_shielded_rollout_hitch & hitch_violation)
-            backup_active_next = backup_active_prev | should_fallback
+            backup_active_next = backup_active_prev | (shielded & should_fallback)
             applied_action = jnp.where(backup_active_next, u_backup_norm, action)
 
         reward = self.get_reward(q_reward)

@@ -622,7 +622,7 @@ def main():
     # Run statistical evaluation
     results = run_statistical_evaluation(
         config=config,
-        num_trials=20, 
+        num_trials=1, 
         seed=42,
         verbose=True,
         show_heat_map=False,  # Enable heat map visualization

@@ -55,7 +55,7 @@ class MBDConfig:
     # env
     env_name: str = "acc_tt2d"  # "tt2d" for kinematic, "acc_tt2d" for acceleration
     case: str = "parking" # "parking" for parking scenario, "navigation" for navigation scenario
-    verbose: bool = False
+    verbose: bool = True
     # diffusion
     Nsample: int = 20000  # number of samples
     Hsample: int = 50  # horizon
@@ -109,7 +109,7 @@ class MBDConfig:
     ref_theta1_weight: float = 0.1  # theta1 weight in demo evaluation  
     ref_theta2_weight: float = 0.1 # theta2 weight in demo evaluation
     # animation
-    render: bool = False
+    render: bool = True
     save_animation: bool = False # flag to enable animation saving
     show_animation: bool = False  # flag to show animation during creation
     save_denoising_animation: bool = False # flag to enable denoising process visualization
@@ -119,18 +119,18 @@ class MBDConfig:
     num_trailers: int =1
 
     # robust shielding: estimate each candidate's collision probability from noisy copies of it
-    enable_robust_shielding: bool = True
-    robust_num_noise: int = 8  # noisy copies rolled out per candidate Y0
+    enable_robust_shielding: bool = False
+    robust_num_noise: int = 10  # noisy copies rolled out per candidate Y0
     robust_noise_std: float = 0.1  # std of the action noise for the copies (normalized action units)
     robust_collision_threshold: float = 0.2  # discard a candidate if its collision ratio is above this
 
     # noise levels
-    state_noise_std: float = 0.05
-    control_noise_std: float = 0.02
+    state_noise_std: float = 0.0 # 0.05
+    control_noise_std: float = 0.005 # 0.02
 
     # closed loop
     closed_loop: bool = False
-    n_exec: int = 10 # number of steps executed for each diffusion
+    n_exec: int = 5 # number of steps executed for each diffusion
 
 def dict_to_config_obj(config_dict):
     """

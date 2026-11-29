@@ -317,14 +317,16 @@ class TractorTrailer2d:
         if visualization_mode is None:
             visualization_mode = self.visualization_mode
         rng_u, rng_x = random.split(rng)
-        action = action + self.control_noise_std * random.normal(rng_u, action.shape)
-        next_state = self._step_internal(state, action, visualization_mode)
+        action = action + self.control_noise_std * random.normal(rng_u, (2,)) * jnp.asarray([1.0, 0.0]) + jnp.asarray([0.0, 0.1])
+        action = jnp.clip(action, -1., 1.)
+        # Real system: no shield (shielding is a planning-time tool applied in step_model only)
+        next_state = self._step_internal(state, action, visualization_mode, False)
         q = next_state.pipeline_state
         q_noisy = q + jnp.asarray(self.state_noise_std) * random.normal(rng_x, q.shape)
         return next_state.replace(pipeline_state=q_noisy, obs=q_noisy)
 
-    @partial(jax.jit, static_argnums=(0, 3))  # visualization_mode is static argument 3
-    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:
+    @partial(jax.jit, static_argnums=(0, 3, 4))  # visualization_mode is static argument 3
+    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool, shielded: bool = True) -> State:
         """Internal step function with explicit visualization_mode parameter."""
         action = jnp.clip(action, -1.0, 1.0)
         # Persist backup mode across steps; once entered, stay in backup for remainder
@@ -374,7 +376,7 @@ class TractorTrailer2d:
                 return self._step_without_shielded_rollout(q_prop)
             
             # Select method based on shielded rollout flags
-            use_shielded_rollout = self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch
+            use_shielded_rollout = shielded and (self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch)
             
             q_final, obstacle_collision, hitch_violation = jax.lax.cond(
                 use_shielded_rollout,
@@ -387,7 +389,7 @@ class TractorTrailer2d:
             # Determine if fallback should start at this step
             should_fallback = (self.enable_shielded_rollout_collision & obstacle_collision) | \
                               (self.enable_shielded_rollout_hitch & hitch_violation)
-            backup_active_next = backup_active_prev | should_fallback
+            backup_active_next = backup_active_prev | (shielded & should_fallback)
             applied_action = jnp.where(backup_active_next, u_backup_norm, action)
         
         # Compute reward on q_reward (the state we want to evaluate)

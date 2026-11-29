@@ -115,8 +115,8 @@ class AccTractorTrailer2d(TractorTrailer2d):
         
         return jnp.array([px_dot, py_dot, theta1_dot, theta2_dot, v_dot, delta_dot])
     
-    @partial(jax.jit, static_argnums=(0, 3))  # visualization_mode is static argument 3
-    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:
+    @partial(jax.jit, static_argnums=(0, 3, 4))  # visualization_mode is static argument 3
+    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool, shielded: bool = True) -> State:
         """Internal step function with explicit visualization_mode parameter."""
         action = jnp.clip(action, -1.0, 1.0)
         # Persist backup mode across steps; once entered, remain in backup
@@ -170,7 +170,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
                 return self._step_without_shielded_rollout(q_prop)
             
             # Select method based on shielded rollout flags
-            use_shielded_rollout = self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch
+            use_shielded_rollout = shielded and (self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch)
             
             q_final, obstacle_collision, hitch_violation = jax.lax.cond(
                 use_shielded_rollout,
@@ -183,7 +183,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
             # Determine if fallback should start at this step
             should_fallback = (self.enable_shielded_rollout_collision & obstacle_collision) | \
                               (self.enable_shielded_rollout_hitch & hitch_violation)
-            backup_active_next = backup_active_prev | should_fallback 
+            backup_active_next = backup_active_prev | (shielded & should_fallback)
             applied_action = jnp.where(backup_active_next, u_backup_norm, action)
         
         # Compute reward on q_reward (the state we want to evaluate)

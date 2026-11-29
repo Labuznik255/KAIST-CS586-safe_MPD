@@ -11,7 +11,7 @@ This script demonstrates how to:
 
 import jax.numpy as jnp
 import mbd
-from mbd.planners.mbd_planner import MBDConfig, run_diffusion
+from mbd.planners.mbd_planner import MBDConfig, run_diffusion, run_closed_loop
 from mbd.envs.env import Env
 
 
@@ -20,22 +20,22 @@ def main():
     # Step 1: Create configuration (using defaults, modify as needed)
     # ============================================================
     config = MBDConfig(
-        env_name="acc_tt2d",       # "tt2d" for kinematic, "acc_tt2d" for acceleration control
-        case="navigation",         # Use "navigation" for custom environments
-        Nsample=20000,             # Number of samples (reduce for faster testing)
-        Hsample=50,                # Planning horizon
-        Ndiffuse=100,               # Diffusion steps (reduce for faster testing)
-        render=True,
-        save_animation=False,
-        show_animation=True,
-        save_denoising_animation=False,
+        # env_name="acc_tt2d",       # "tt2d" for kinematic, "acc_tt2d" for acceleration control
+        # case="navigation",         # Use "navigation" for custom environments
+        # Nsample=20000,             # Number of samples (reduce for faster testing)
+        # Hsample=50,                # Planning horizon
+        # Ndiffuse=100,               # Diffusion steps (reduce for faster testing)
+        # render=True,
+        # save_animation=False,
+        # show_animation=True,
+        # save_denoising_animation=False,
     )
     
     # ============================================================
     # Step 2: Create custom environment with 'navigation' mode (or, use 'parking' mode for predefined parking scenario)
     # ============================================================
     # Create base environment
-    env_config = Env(width=32.0, height=32.0, case="navigation")
+    env_config = Env()
     
     # ============================================================
     # Step 3: Create the robot environment with the custom config
@@ -109,7 +109,11 @@ def main():
     print(f"  Initial position: {env.x0}")
     print(f"  Goal position: {env.xg}")
     
-    rew_final, Y0, trajectory_states, timing_info = run_diffusion(args=config, env=env)
+    if config.closed_loop:
+        rew_final, Y0, trajectory_states, timing_info = run_closed_loop(args=config, env=env, n_exec=config.n_exec)
+    else:
+        rew_final, Y0, trajectory_states, timing_info = run_diffusion(args=config, env=env)
+
     
     print(f"\nPlanning completed!")
     print(f"  Final reward: {rew_final:.3f}")
