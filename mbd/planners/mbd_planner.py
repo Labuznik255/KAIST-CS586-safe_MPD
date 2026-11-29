@@ -126,7 +126,9 @@ class MBDConfig:
     state_noise_std: float = 0.1
     control_noise_std: float = 0.1
 
-    # 
+    # closed loop
+    closed_loop: bool = True
+    n_exec: int = 10 # number of steps executed for each diffusion
 
 def dict_to_config_obj(config_dict):
     """
@@ -786,7 +788,17 @@ def run_diffusion(args=None, env=None, state_init=None):
     return rew_final, Y0, trajectory_states, timing_info
 
 
-def run_closed_loop(args=None, env=None, n_exec=5, total_steps=None):
+def _strongly_typed(state):
+    """Give every leaf of a State an explicit dtype (no weak types).
+
+    env.reset() builds some fields from Python scalars (weakly typed), env.step() returns
+    float32 arrays. Planning from both kinds of state would compile the planner's jitted
+    functions twice, the second time inside the timed diffusion. Canonicalizing avoids it.
+    """
+    return jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.asarray(x).dtype), state)
+
+
+def run_closed_loop(args=None, env=None, n_exec=5):
     """
     Receding-horizon (closed-loop) control with the diffusion planner, on the same
     step budget as open-loop run_diffusion.
@@ -818,7 +830,7 @@ def run_closed_loop(args=None, env=None, n_exec=5, total_steps=None):
     elif args is None:
         raise ValueError("args parameter is required and cannot be None")
     assert 1 <= n_exec <= args.Hsample, "n_exec must be between 1 and Hsample"
-    total_steps = args.Hsample if total_steps is None else int(total_steps)
+    total_steps = args.Hsample
     num_plans = -(-total_steps // n_exec)  # ceil
 
     from dataclasses import replace
@@ -829,7 +841,7 @@ def run_closed_loop(args=None, env=None, n_exec=5, total_steps=None):
     loop_start = time.time()
     rng = jax.random.PRNGKey(args.seed)
     rng, rng_reset = jax.random.split(rng)
-    state = env.reset(rng_reset)
+    state = _strongly_typed(env.reset(rng_reset))
     state_start = state
 
     states = [state.pipeline_state]
@@ -854,7 +866,7 @@ def run_closed_loop(args=None, env=None, n_exec=5, total_steps=None):
         for t in range(min(n_exec, total_steps - len(actions))):
             rng, rng_step = jax.random.split(rng)
             action = jnp.array(Y0[t])
-            state = step_env_real_jit(state, action, rng_step, None)
+            state = _strongly_typed(step_env_real_jit(state, action, rng_step, None))
             states.append(state.pipeline_state)
             actions.append(action)
             collision = collision or bool(state.collision)
@@ -972,7 +984,10 @@ if __name__ == "__main__":
     # Set goal angles based on motion preference
     if config.motion_preference in [-1, -2]:  # backward parking
         env.set_goal_pos(theta1=jnp.pi/2, theta2=jnp.pi/2)  # backward parking
-    
-    rew_final, Y0, trajectory_states, timing_info = run_diffusion(args=config, env=env)
+
+    if config.closed_loop:
+        rew_final, Y0, trajectory_states, timing_info = run_closed_loop(args=config, env=env, n_exec=config.n_exec)
+    else:
+        rew_final, Y0, trajectory_states, timing_info = run_diffusion(args=config, env=env)
     #print(f"final trajectory: {trajectory_states}")
     end_time = time.time()
