@@ -200,8 +200,8 @@ class KinematicBicycle2d(TractorTrailer2d):
         """Check collision with only tractor geometry (no hitch violations)"""
         return self.check_obstacle_collision(x, obs_circles, obs_rectangles)
     
-    @partial(jax.jit, static_argnums=(0, 3, 4))
-    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool, shielded: bool = True) -> State:
+    @partial(jax.jit, static_argnums=(0, 3))
+    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:
         action = jnp.clip(action, -1.0, 1.0)
         # Persist backup mode across steps; once entered, stay in backup
         backup_active_prev = state.in_backup_mode
@@ -227,25 +227,12 @@ class KinematicBicycle2d(TractorTrailer2d):
             applied_action = action_eff_norm
             backup_active_next = backup_active_prev
         else:
+            # Plain model step; the shield is applied outside, by mbd.utils.shielded_step
             q_proposed = euler(self.tractor_trailer_dynamics, q, u_scaled, self.dt)
-            def use_shielded_rollout_fn(args):
-                q_prop, = args
-                return self._step_with_shielded_rollout((q, q_prop))
-            def use_naive_penalty_fn(args):
-                q_prop, = args
-                return self._step_without_shielded_rollout(q_prop)
-            use_shielded_rollout = shielded and (self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch)
-            q_final, obstacle_collision, hitch_violation = jax.lax.cond(
-                use_shielded_rollout,
-                use_shielded_rollout_fn,
-                use_naive_penalty_fn,
-                (q_proposed,)
-            )
+            q_final, obstacle_collision, hitch_violation = self._step_without_shielded_rollout(q_proposed)
             q_reward = q_final
-            should_fallback = (self.enable_shielded_rollout_collision & obstacle_collision) | \
-                              (self.enable_shielded_rollout_hitch & hitch_violation)
-            backup_active_next = backup_active_prev | (shielded & should_fallback)
-            applied_action = jnp.where(backup_active_next, u_backup_norm, action)
+            applied_action = action_eff_norm
+            backup_active_next = backup_active_prev
         reward = self.get_reward(q_reward)
         reward = jnp.where(obstacle_collision, reward - self.collision_penalty, reward)
         reward = jnp.where(hitch_violation, reward - self.hitch_penalty, reward)

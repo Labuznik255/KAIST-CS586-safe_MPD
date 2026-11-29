@@ -23,42 +23,89 @@ def eval_us(step_env, state, us):
     _, rew_seq = jax.lax.scan(step, state, us)
     return rew_seq
 
-def rollout_us(step_env, state, us):
-    def step(state, u):
-        state = step_env(state, u)
-        return state, (state.reward, state.pipeline_state, state.applied_action)
-    # Warm-initialize carry to match shape if necessary by a no-op step
-    zero_u = jnp.zeros_like(us[0]) if us.shape[0] > 0 else jnp.zeros((2,))
-    state_init = step_env(state, zero_u)
-    final_state, (rew_seq, pipeline_state_seq, applied_action_seq) = jax.lax.scan(step, state_init, us) # NOTE: returns stack of (rew, pipeline_state, applied_action). _ is the final carry, which is final state in this case
-    return rew_seq, pipeline_state_seq, applied_action_seq
+def shielded_step(env, state, u, key=None, robust=None):
+    """One model step with the shield applied outside the dynamics.
 
-def rollout_us_collision(step_env, state, us):
+    1. Propose the step with the plain model (env._step_internal).
+    2. Detect collision with env.shield_violation (the same detection for both modes):
+       - classical (robust=None): on the proposed step.
+       - robust (robust=(num_noise, noise_std, threshold)): also on num_noise noisy copies of
+         the action u + noise_std * N(0, I) from the same state;
+         ratio = n_collision_detected / num_noise.
+    3. Trigger the backup policy (env.backup_action) when classical detection fires on the
+       proposed step, or (robust) when ratio > threshold.
+
+    Returns the next State; state.shield_active tells whether the backup was used, and
+    state.applied_action is the action actually applied.
+    """
+    vis = env.visualization_mode
+    u = jnp.clip(u, -1.0, 1.0)
+    nxt = env._step_internal(state, u, vis)
+
+    en_col = env.enable_shielded_rollout_collision
+    en_hitch = env.enable_shielded_rollout_hitch
+    if env.enable_projection or env.enable_guidance or not (en_col or en_hitch):
+        return nxt  # shield not used with projection / guidance, or disabled
+
+    q = state.pipeline_state
+    obs, hitch = env.shield_violation(q, nxt.pipeline_state)
+    trigger = (en_col & obs) | (en_hitch & hitch)
+
+    if robust is not None:
+        num_noise, noise_std, threshold = robust
+        us = jnp.clip(u + noise_std * jax.random.normal(key, (num_noise,) + u.shape), -1.0, 1.0)
+        q_props = jax.vmap(env.propose, in_axes=(None, 0))(q, us)
+        obs_n, hitch_n = jax.vmap(env.shield_violation, in_axes=(None, 0))(q, q_props)
+        detected = (en_col & obs_n) | (en_hitch & hitch_n)
+        ratio = detected.mean()
+        trigger = trigger | (ratio > threshold)
+        obs = obs | jnp.any(obs_n)
+        hitch = hitch | jnp.any(hitch_n)
+
+    backup = env._step_internal(state, env.backup_action(q), vis)
+    out = jax.tree_util.tree_map(lambda b, p: jnp.where(trigger, b, p), backup, nxt)
+    # Penalize steps where the shield fired (same penalties as the previous in-env shield)
+    penalty = jnp.where(obs, env.collision_penalty, 0.0) + jnp.where(hitch, env.hitch_penalty, 0.0)
+    reward = jnp.where(trigger, out.reward - penalty, out.reward)
+    return out.replace(reward=reward, shield_active=jnp.asarray(trigger))
+
+
+def _scan_steps(step_env, state, us, keys):
+    """Scan step_env over us (and per-step keys if given), after a zero-action warm-up step."""
+    zero_u = jnp.zeros_like(us[0]) if us.shape[0] > 0 else jnp.zeros((2,))
+    if keys is None:
+        state_init = step_env(state, zero_u)  # Warm-initialize carry to match shape/dtypes
+        def step(s, u):
+            s = step_env(s, u)
+            return s, s
+        return jax.lax.scan(step, state_init, us)
+    state_init = step_env(state, zero_u, keys[0])
+    def step_k(s, uk):
+        u, k = uk
+        s = step_env(s, u, k)
+        return s, s
+    return jax.lax.scan(step_k, state_init, (us, keys))
+
+
+def rollout_us(step_env, state, us, keys=None):
+    """Roll out us. keys: optional (H, ...) per-step PRNG keys, passed to step_env(state, u, key)."""
+    _, states = _scan_steps(step_env, state, us, keys)
+    return states.reward, states.pipeline_state, states.applied_action
+
+def rollout_us_collision(step_env, state, us, keys=None):
     """Roll out an action sequence and return True if any step hit an obstacle (state.collision)."""
-    def step(state, u):
-        state = step_env(state, u)
-        return state, state.collision
-    zero_u = jnp.zeros_like(us[0]) if us.shape[0] > 0 else jnp.zeros((2,))
-    state_init = step_env(state, zero_u)  # warm-initialize carry dtypes, same as rollout_us
-    _, collision_seq = jax.lax.scan(step, state_init, us)
-    return jnp.any(collision_seq)
+    _, states = _scan_steps(step_env, state, us, keys)
+    return jnp.any(states.collision)
 
-def rollout_us_with_terminal(step_env, env, state, us):
+def rollout_us_with_terminal(step_env, env, state, us, keys=None):
     """Rollout with terminal reward computed separately from stage rewards"""
-    def step(state, u):
-        state = step_env(state, u)
-        return state, (state.reward, state.pipeline_state, state.applied_action)
-    zero_u = jnp.zeros_like(us[0]) if us.shape[0] > 0 else jnp.zeros((2,))
-    state_init = step_env(state, zero_u)
-    final_state, (rew_seq, pipeline_state_seq, applied_action_seq) = jax.lax.scan(step, state_init, us)
-    
+    final_state, states = _scan_steps(step_env, state, us, keys)
     # Compute mean of stage rewards first, then add separate terminal reward
-    stage_reward_mean = rew_seq.mean()
+    stage_reward_mean = states.reward.mean()
     terminal_reward = env.get_terminal_reward(final_state.pipeline_state)
     total_reward = stage_reward_mean + env.terminal_reward_weight * terminal_reward
-    
     # Return total reward plus sequences for states and applied controls
-    return total_reward, pipeline_state_seq, applied_action_seq
+    return total_reward, states.pipeline_state, states.applied_action
 
 # def render_us(step_env, sys, state, us):
 #     rollout = []

@@ -115,8 +115,8 @@ class AccTractorTrailer2d(TractorTrailer2d):
         
         return jnp.array([px_dot, py_dot, theta1_dot, theta2_dot, v_dot, delta_dot])
     
-    @partial(jax.jit, static_argnums=(0, 3, 4))  # visualization_mode is static argument 3
-    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool, shielded: bool = True) -> State:
+    @partial(jax.jit, static_argnums=(0, 3))  # visualization_mode is static argument 3
+    def _step_internal(self, state: State, action: jax.Array, visualization_mode: bool) -> State:
         """Internal step function with explicit visualization_mode parameter."""
         action = jnp.clip(action, -1.0, 1.0)
         # Persist backup mode across steps; once entered, remain in backup
@@ -158,33 +158,13 @@ class AccTractorTrailer2d(TractorTrailer2d):
             applied_action = action_eff_norm
             backup_active_next = backup_active_prev
         else:
-            # Use original conditional logic for non-projection/non-guidance methods
+            # Plain model step. The shield (collision detection + backup policy) is applied
+            # outside the dynamics, by mbd.utils.shielded_step, during diffusion rollouts.
             q_proposed = euler(self.tractor_trailer_dynamics, q, u_scaled, self.dt)
-            
-            def use_shielded_rollout_fn(args):
-                q_prop, = args
-                return self._step_with_shielded_rollout((q, q_prop))
-            
-            def use_naive_penalty_fn(args):
-                q_prop, = args
-                return self._step_without_shielded_rollout(q_prop)
-            
-            # Select method based on shielded rollout flags
-            use_shielded_rollout = shielded and (self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch)
-            
-            q_final, obstacle_collision, hitch_violation = jax.lax.cond(
-                use_shielded_rollout,
-                use_shielded_rollout_fn,
-                use_naive_penalty_fn,
-                (q_proposed,)
-            )
-            q_reward = q_final  # For other methods, q_reward = q_final
-
-            # Determine if fallback should start at this step
-            should_fallback = (self.enable_shielded_rollout_collision & obstacle_collision) | \
-                              (self.enable_shielded_rollout_hitch & hitch_violation)
-            backup_active_next = backup_active_prev | (shielded & should_fallback)
-            applied_action = jnp.where(backup_active_next, u_backup_norm, action)
+            q_final, obstacle_collision, hitch_violation = self._step_without_shielded_rollout(q_proposed)
+            q_reward = q_final
+            applied_action = action_eff_norm
+            backup_active_next = backup_active_prev
         
         # Compute reward on q_reward (the state we want to evaluate)
         reward = self.get_reward(q_reward[:4])  # Use first 4 elements for kinematic reward
@@ -206,12 +186,6 @@ class AccTractorTrailer2d(TractorTrailer2d):
                              collision=jnp.asarray(obstacle_collision))
 
     @partial(jax.jit, static_argnums=(0,))
-    def _step_with_shielded_rollout(self, data):
-        """Step function with shielded rollout enabled"""
-        q, q_proposed = data
-        return self.shielded_rollout(q, q_proposed)
-    
-    @partial(jax.jit, static_argnums=(0,))
     def _step_without_shielded_rollout(self, q_proposed):
         """Step function with simple forward dynamics (no shielded rollout)"""
         # Check collision and hitch violations on q_proposed (for penalty computation)
@@ -220,46 +194,30 @@ class AccTractorTrailer2d(TractorTrailer2d):
         
         return q_proposed, obstacle_collision, hitch_violation
 
+    # ---- Shield interface, used by mbd.utils.shielded_step ----
     @partial(jax.jit, static_argnums=(0,))
-    def shielded_rollout(self, q, q_proposed):
+    def shield_violation(self, q, q_proposed):
         """
-        Shielded rollout for acceleration dynamics with correct safety checking logic.
-        
-        Logic:
-        1. Use pre-computed q_proposed as the desired next state
-        2. If velocity is high, do additional rollout until stop → q_candidate_final (for safety checking only)
-        3. Check safety during the entire rollout (from q_proposed to q_candidate_final)
-        4. If safe → return q_proposed; if unsafe → return q_shielded (apply backup control for this step)
+        Collision detection used to trigger the backup policy: (obstacle_collision, hitch_violation).
+
+        Checks q_proposed and, if it is still moving, the braking rollout from q_proposed until stop,
+        so a violation is flagged when braking would no longer avoid it.
         """
-        # Step 1: Use pre-computed proposed state (already computed via euler in step function)
-        q_new = q_proposed
-        
-        # Step 2: Check if we need additional rollout for safety checking
-        v_new = q_new[4]
-        v_cur = q[4]
-        
-        # Choose safety checking strategy based on velocity
-        # For very low velocities, use simple single-step check
-        # For higher velocities, use predictive rollout checking
-        obstacle_collision, hitch_violation = jax.lax.cond(
+        v_new = q_proposed[4]
+        return jax.lax.cond(
             jnp.abs(v_new) <= self._v_threshold,
             self._check_safety_single_step,
             self._check_safety_with_rollout,
-            (q_new, v_new)
+            (q_proposed, v_new)
         )
-        
-        # Step 4: Return q_new if safe, otherwise apply backup control for this step
-        # Backup control aims to decelerate towards zero velocity and zero steering rate
-        decel_sign = jnp.where(v_cur > self._v_threshold, -1.0, jnp.where(v_new < -self._v_threshold, 1.0, 0.0))
-        a_backup = jnp.clip(jnp.abs(v_cur/self.dt), 0, self.a_max)
-        u_backup_scaled = jnp.array([decel_sign * a_backup, 0.0])
-        q_backup = euler(self.tractor_trailer_dynamics, q, u_backup_scaled, self.dt)
-        # If any violation and the corresponding shield flag is enabled, use backup-stepped state
-        use_backup = (self.enable_shielded_rollout_collision & obstacle_collision) | \
-                     (self.enable_shielded_rollout_hitch & hitch_violation)
-        q_final = jnp.where(use_backup, q_backup, q_new)
-        
-        return q_final, obstacle_collision, hitch_violation
+
+    @partial(jax.jit, static_argnums=(0,))
+    def backup_action(self, q):
+        """Normalized backup action: brake towards zero velocity, zero steering rate."""
+        v_curr = q[4]
+        decel_sign = jnp.where(v_curr > self._v_threshold, -1.0, jnp.where(v_curr < -self._v_threshold, 1.0, 0.0))
+        a_backup = jnp.clip(jnp.abs(v_curr / self.dt), 0, self.a_max)
+        return jnp.array([decel_sign * a_backup / self.a_max, 0.0])
 
     @partial(jax.jit, static_argnums=(0,))
     def _check_safety_single_step(self, data):

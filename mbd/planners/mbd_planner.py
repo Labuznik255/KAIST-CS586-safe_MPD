@@ -13,6 +13,7 @@ from mbd.utils import (
     rollout_us, 
     rollout_us_with_terminal,
     rollout_us_collision,
+    shielded_step,
     create_animation, 
     create_denoising_animation
 )
@@ -118,11 +119,12 @@ class MBDConfig:
     # scalability: number of trailers (0=bicycle, 1=single trailer (default), >1 n-trailer simplified cost)
     num_trailers: int =1
 
-    # robust shielding: estimate each candidate's collision probability from noisy copies of it
+    # robust shielding: at every rollout step, run the shield's collision detection on noisy copies
+    # of the action; apply the backup policy if n_detected / robust_num_noise > robust_collision_threshold
     enable_robust_shielding: bool = True
-    robust_num_noise: int = 20  # noisy copies rolled out per candidate Y0
+    robust_num_noise: int = 20  # noisy copies of the action checked per step
     robust_noise_std: float = 0.1  # std of the action noise for the copies (normalized action units)
-    robust_collision_threshold: float = 0.2  # discard a candidate if its collision ratio is above this
+    robust_collision_threshold: float = 0.2  # use the backup policy if the detected-collision ratio is above this
 
     # noise levels
     state_noise_std: float = 0.0 # 0.05
@@ -265,13 +267,13 @@ def run_diffusion(args=None, env=None, state_init=None):
         step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit, rollout_collision_jit = _jit_function_cache[cache_key]
     else:
         logging.info(f"Creating new environment JIT functions")
-        # Diffusion rollouts use the (noise-free) model dynamics
-        step_env_jit = jax.jit(env.step_model)
+        # Diffusion rollouts use the (noise-free) model dynamics with the classical shield
+        step_env_jit = jax.jit(partial(shielded_step, env))
         # Real execution uses the noisy env.step; arg 3 (visualization_mode) is static
         step_env_real_jit = jax.jit(env.step, static_argnums=(3,))
         rollout_us_jit = jax.jit(partial(rollout_us, step_env_jit))
         rollout_us_with_terminal_jit = jax.jit(partial(rollout_us_with_terminal, step_env_jit, env))
-        rollout_collision_jit = jax.jit(partial(rollout_us_collision, step_env_jit))  # robust shielding
+        rollout_collision_jit = jax.jit(partial(rollout_us_collision, step_env_jit))
         _jit_function_cache[cache_key] = (step_env_jit, step_env_real_jit, rollout_us_jit, rollout_us_with_terminal_jit, rollout_collision_jit)
     
     # NOTE: a, b = jax.random.split(b) is a standard way to use random. always use a as random variable, not b. 
@@ -426,7 +428,18 @@ def run_diffusion(args=None, env=None, state_init=None):
             Y0s = Y0s.at[:, :, 0].set(velocity_final)
 
             # esitimate mu_0tm1
-            rewss, qs, us_applied_seq = jax.vmap(rollout_us_with_terminal_jit, in_axes=(None, 0))(state_init, Y0s)
+            if enable_robust_shielding:
+                # Robust shield: per-step collision detection on noisy copies of the action (see shielded_step)
+                rng, robust_rng = jax.random.split(rng)
+                step_keys = jax.random.split(robust_rng, Nsample * Hsample)
+                step_keys = step_keys.reshape((Nsample, Hsample) + step_keys.shape[1:])
+                robust_step = partial(shielded_step, env,
+                                      robust=(robust_num_noise, robust_noise_std, robust_collision_threshold))
+                rewss, qs, us_applied_seq = jax.vmap(
+                    partial(rollout_us_with_terminal, robust_step, env), in_axes=(None, 0, 0)
+                )(state_init, Y0s, step_keys)
+            else:
+                rewss, qs, us_applied_seq = jax.vmap(rollout_us_with_terminal_jit, in_axes=(None, 0))(state_init, Y0s)
             rews = rewss  # rollout_us_with_terminal now returns total reward directly (mean + terminal)
             # Replace sampled controls with actually applied (if shield applied) controls
             Y0s_effective = us_applied_seq
@@ -450,22 +463,6 @@ def run_diffusion(args=None, env=None, state_init=None):
                 demo_mask = logpdemo > logp0
                 logp0 = jnp.where(demo_mask, logpdemo, logp0)
                 #logp0 = (logp0 - logp0.mean()) / logp0.std() / temp_sample # FIXME: I commented it out since I don't know why this is necessary.
-
-            # Robust shielding: instead of relying only on the shield's per-step check,
-            # estimate how likely each candidate is to collide under action noise and
-            # discard the risky ones.
-            if enable_robust_shielding:
-                rng, robust_rng = jax.random.split(rng)
-                eps_robust = jax.random.normal(robust_rng, (Nsample, robust_num_noise, Hsample, Nu))
-                Y0s_noised = jnp.clip(Y0s[:, None] + robust_noise_std * eps_robust, -1.0, 1.0)
-                # Roll out all Nsample * robust_num_noise copies at once
-                collided = jax.vmap(rollout_collision_jit, in_axes=(None, 0))(
-                    state_init, Y0s_noised.reshape(Nsample * robust_num_noise, Hsample, Nu))
-                collision_ratio = collided.reshape(Nsample, robust_num_noise).mean(axis=1)  # (Nsample,)
-                discard = collision_ratio > robust_collision_threshold
-                # Never discard every candidate: if all exceed the threshold, keep the least risky ones
-                discard = jnp.where(jnp.all(discard), collision_ratio > collision_ratio.min(), discard)
-                logp0 = jnp.where(discard, -jnp.inf, logp0)  # zero softmax weight
 
             weights = jax.nn.softmax(logp0)
             Ybar = jnp.einsum("n,nij->ij", weights, Y0s_effective)  # NOTE: update only with reward
@@ -567,8 +564,21 @@ def run_diffusion(args=None, env=None, state_init=None):
     rng_exp, rng = jax.random.split(rng)
     Ybars, Y0 = reverse(YN, rng_exp, state_init) # NOTE: YN: all zeros, one trajectory of actions 
     
+    # Model rollout of a plan with the same shield as used during diffusion (classical or robust)
+    if args.enable_robust_shielding:
+        _robust_rollout = jax.jit(partial(
+            rollout_us_with_terminal,
+            partial(shielded_step, env,
+                    robust=(args.robust_num_noise, args.robust_noise_std, args.robust_collision_threshold)),
+            env))
+        rng, rng_final = jax.random.split(rng)
+        final_keys = jax.random.split(rng_final, args.Hsample)
+        rollout_final = lambda Y: _robust_rollout(state_init, Y, final_keys)
+    else:
+        rollout_final = lambda Y: rollout_us_with_terminal_jit(state_init, Y)
+
     # Replace final Y0 with actually applied (shielded) control sequence
-    _, _, Y0_applied = rollout_us_with_terminal_jit(state_init, Y0)
+    _, _, Y0_applied = rollout_final(Y0)
     Y0 = Y0_applied
     
     pure_diffusion_time = time.time() - pure_diffusion_start_time
@@ -769,7 +779,7 @@ def run_diffusion(args=None, env=None, state_init=None):
             create_denoising_animation(env, Ybars, args, step_env_jit, state_init, frame_skip=args.frame_skip)
 
     # Optional final reward computation (for display only, not included in timing)
-    rew_final, _, _ = rollout_us_with_terminal_jit(state_init, Y0)  # Use Y0
+    rew_final, _, _ = rollout_final(Y0)  # Use Y0
     # rew_final is already the total reward (mean + terminal), no need to call .mean()
     
     # Print detailed timing report
@@ -880,7 +890,7 @@ def run_closed_loop(args=None, env=None, n_exec=5):
 
     env_funcs = _jit_function_cache.get(f"{type(env).__name__}_env_funcs")
     rollout_terminal = (env_funcs[3] if env_funcs
-                        else jax.jit(partial(rollout_us_with_terminal, jax.jit(env.step_model), env)))
+                        else jax.jit(partial(rollout_us_with_terminal, jax.jit(partial(shielded_step, env)), env)))
     rew_final, _, _ = rollout_terminal(state_start, Y0_exec)
 
     timing_info = {
