@@ -32,7 +32,7 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import mbd
-from mbd.planners.mbd_planner import MBDConfig, run_diffusion, clear_jit_cache
+from mbd.planners.mbd_planner import MBDConfig, run_diffusion, clear_jit_cache, run_closed_loop
 from mbd.utils import create_animation, merge_progress_videos
 from mbd.envs.env import Env
 
@@ -400,7 +400,10 @@ def run_statistical_evaluation(config: MBDConfig,
         initial_x, initial_y = float(env.x0[0]), float(env.x0[1])
 
         # Run diffusion
-        rew_final, Y0, trajectory_states, timing_info = run_diffusion(args=config, env=env)
+        if config.closed_loop:
+            rew_final, Y0, trajectory_states, timing_info = run_closed_loop(args=config, env=env, n_exec=config.n_exec)
+        else:
+            rew_final, Y0, trajectory_states, timing_info = run_diffusion(args=config, env=env)
         
         # Evaluate trial result using entire trajectory for constraint checks
         trial_result = evaluate_trial_result(trajectory_states, env)
@@ -614,35 +617,6 @@ def main():
     
     # Create base configuration for parking scenario
     config = MBDConfig(
-        # Core settings
-        env_name="tt2d",
-        case="parking", 
-        motion_preference=0,  # No motion preference
-        enable_demo=False,    # No demonstration
-        # Reduce computational cost for testing
-        Nsample=5000,
-        Hsample=30,
-        Ndiffuse=100,
-        # Disable rendering for batch evaluation
-        render=False,
-        save_animation=False,
-        show_animation=False,
-        save_denoising_animation=False,
-        verbose=False,
-        # Algorithm
-        enable_shielded_rollout_collision=True,
-        enable_shielded_rollout_hitch=True,
-        enable_projection=False,
-        enable_guidance=False,
-        terminal_reward_weight=5.0,
-        terminal_reward_threshold=20.0,
-        temp_sample=0.00001,
-        steering_weight=0.01,
-        reward_threshold=50.0,
-        k_switch=3.0,
-        hitch_angle_weight=0.01,
-        d_thr_factor=1.0,
-        num_trailers=1
     )
     
     # Run statistical evaluation

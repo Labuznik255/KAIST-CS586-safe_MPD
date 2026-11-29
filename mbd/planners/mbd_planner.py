@@ -73,11 +73,7 @@ class MBDConfig:
     enable_shielded_rollout_hitch: bool = True  # whether to use shielded rollout for hitch violation
     enable_projection: bool = False  # whether to use projection to safe set
     enable_guidance: bool = False  # whether to use gradient descent guidance for safety
-    # robust shielding: estimate each candidate's collision probability from noisy copies of it
-    enable_robust_shielding: bool = False
-    robust_num_noise: int = 8  # noisy copies rolled out per candidate Y0
-    robust_noise_std: float = 0.1  # std of the action noise for the copies (normalized action units)
-    robust_collision_threshold: float = 0.2  # discard a candidate if its collision ratio is above this
+
     # physical parameters
     l1: float = 3.23  # tractor wheelbase
     l2: float = 2.9   # trailer length
@@ -122,12 +118,18 @@ class MBDConfig:
     # scalability: number of trailers (0=bicycle, 1=single trailer (default), >1 n-trailer simplified cost)
     num_trailers: int =1
 
+    # robust shielding: estimate each candidate's collision probability from noisy copies of it
+    enable_robust_shielding: bool = True
+    robust_num_noise: int = 8  # noisy copies rolled out per candidate Y0
+    robust_noise_std: float = 0.1  # std of the action noise for the copies (normalized action units)
+    robust_collision_threshold: float = 0.2  # discard a candidate if its collision ratio is above this
+
     # noise levels
-    state_noise_std: float = 0.1
-    control_noise_std: float = 0.1
+    state_noise_std: float = 0.05
+    control_noise_std: float = 0.02
 
     # closed loop
-    closed_loop: bool = True
+    closed_loop: bool = False
     n_exec: int = 10 # number of steps executed for each diffusion
 
 def dict_to_config_obj(config_dict):
