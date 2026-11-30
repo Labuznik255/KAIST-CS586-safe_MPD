@@ -119,22 +119,27 @@ Outputs:
 Sweeps a dimensionless perturbation scaling factor $\alpha$ across Perturbation Levels 1, 2, and 3 (`alpha = 0.0` corresponds to nominal Level 0; `alpha = 1.0` corresponds to default full perturbation strength) comparing `baseline` vs. `rmps_replan` (with per-`(level, alpha)` calibrated and cached tubes in `results/tubes/`).
 
 ```bash
-# Fast CPU smoke test (3 scales, 3 seeds, small diffusion budget)
+# Fast CPU smoke test (parking lot backing-in, varied initial poses, 3 scales, 3 seeds)
 JAX_PLATFORMS=cpu MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \
   --scales 0.0 0.5 1.0 --levels 1 2 3 --num-seeds 3 --Nsample 800 --Ndiffuse 25 \
-  --out-dir results/perturbation_sweep_smoke
+  --out-dir results/perturbation_sweep_parking_smoke
 
 # Full GPU sweep on virtualized NVIDIA GRID A100D-20C (VMM disabled)
 XLA_FLAGS="--xla_gpu_experimental_vmm_disabled" MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \
   --scales 0.0 0.2 0.4 0.6 0.8 1.0 --levels 1 2 3 --num-seeds 10 \
   --Nsample 20000 --Ndiffuse 100 --max-steps 150 --max-replans 5 \
-  --out-dir results/perturbation_sweep_gpu
+  --out-dir results/perturbation_sweep_parking_gpu
+
+# Legacy navigation obstacle map (or single fixed parking pose via --fixed-init)
+JAX_PLATFORMS=cpu MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \
+  --env-mode navigation --scales 0.0 0.5 1.0 --levels 1 2 3 --num-seeds 3 \
+  --out-dir results/perturbation_sweep_nav
 
 # Regenerate all plots from saved results without re-running simulations
 MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \
-  --plot-only results/perturbation_sweep_gpu/sweep_results.json
+  --plot-only results/perturbation_sweep_parking_gpu/sweep_results.json
 ```
-Key CLI flags: `--scales`, `--levels`, `--variants`, `--num-seeds`, `--seed-list`, `--Nsample`, `--Ndiffuse`, `--max-steps`, `--max-replans`, `--tube-mode {calibrate,scale}`, `--tube-N-mc`, `--recalibrate`, `--out-dir`, `--plot-only`.
+Key CLI flags: `--env-mode {parking,navigation}` (default `parking`, backing into spaces `[3, 11]` from varied `stat_mbd.py`-style initial poses), `--pose-seed`, `--fixed-init`, `--pos-tol`, `--ang-tol`, `--scales`, `--levels`, `--variants`, `--num-seeds`, `--seed-list`, `--random-seeds` (draw fresh random seeds and pose seed from OS entropy each run), `--Nsample`, `--Ndiffuse`, `--max-steps`, `--max-replans`, `--tube-mode {calibrate,scale}`, `--tube-N-mc`, `--recalibrate`, `--out-dir`, `--plot-only`.
 
 Outputs (saved in `--out-dir`):
 - `sweep_results.json` and `sweep_summary.csv` (full per-episode records, calibrated `max_r_tube_m` / `max_b_hitch_deg`, and aggregated metrics with standard errors)

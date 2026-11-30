@@ -14,21 +14,31 @@ Safe-MPD) vs. `rmps_replan` (Tube-Safe MPD + Online NMPC Backup + Replanning) on
                   `control_noise_std = (0.05 * alpha, 0.05 * alpha)` and
                   `state_disturbance_scale = 0.05 * alpha`
 
+Default Scenario (`--env-mode parking`):
+  - Standard parking lot environment (`Env(case="parking")` in `mbd/envs/env.py`)
+  - Backing-into-parking-space maneuver (`motion_preference=-1`, goal heading `+pi/2`)
+    into target spaces `[3, 11]`
+  - Varied collision-free & jackknife-free initial poses sampled per seed following
+    `tests/stat_mbd.py` (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1` near `0` or `pi`,
+    `theta2 = theta1 + U(-pi/10, pi/10)`), paired across all `(level, scale, variant)`
+  - Use `--fixed-init` to evaluate a single fixed parking pose, or `--env-mode navigation`
+    to evaluate the legacy custom navigation obstacle map.
+
 Usage examples:
-  # Fast CPU smoke test (3 scales, 3 seeds, small diffusion budget):
+  # Fast CPU smoke test (parking lot backing-in, varied initial poses, 3 scales, 3 seeds):
   JAX_PLATFORMS=cpu MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \\
       --scales 0.0 0.5 1.0 --levels 1 2 3 --num-seeds 3 --Nsample 800 --Ndiffuse 25 \\
-      --out-dir results/perturbation_sweep_smoke
+      --out-dir results/perturbation_sweep_parking_smoke
 
   # Full GPU sweep on virtualized NVIDIA GRID A100D-20C (VMM disabled):
   XLA_FLAGS="--xla_gpu_experimental_vmm_disabled" MPLBACKEND=Agg ./.venv/bin/python \\
       tests/sweep_perturbation_magnitude.py \\
       --scales 0.0 0.2 0.4 0.6 0.8 1.0 --levels 1 2 3 --num-seeds 10 \\
-      --Nsample 20000 --Ndiffuse 100 --out-dir results/perturbation_sweep_gpu
+      --Nsample 20000 --Ndiffuse 100 --out-dir results/perturbation_sweep_parking_gpu
 
   # Regenerate figures from saved sweep results without re-running simulations:
   MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \\
-      --plot-only results/perturbation_sweep_gpu/sweep_results.json
+      --plot-only results/perturbation_sweep_parking_gpu/sweep_results.json
 """
 
 from __future__ import annotations
@@ -37,6 +47,7 @@ import argparse
 import csv
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +76,7 @@ from mbd.robust import (  # noqa: E402
     load_tubes,
     run_rmps_episode,
 )
+from mbd.robust.rmps_runner import compute_min_obstacle_clearance_np  # noqa: E402
 from tests.test_robust_rmps import (  # noqa: E402
     VARIANTS,
     classify_episode_outcome,
@@ -179,6 +191,129 @@ def scaled_perturbation_params(level: int, scale: float) -> dict[str, Any]:
     raise ValueError(f"Sweep level must be 1, 2, or 3; got {level}")
 
 
+@dataclass(frozen=True)
+class InitialPoseConfig:
+    """Initial pose parameters for parking lot trials (mirrors `tests/stat_mbd.py::TrialConfig`)."""
+
+    pose_id: int
+    dx: float
+    dy: float
+    theta1: float
+    theta2: float
+    x0: tuple[float, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pose_id": int(self.pose_id),
+            "dx": round(float(self.dx), 4),
+            "dy": round(float(self.dy), 4),
+            "theta1_rad": round(float(self.theta1), 4),
+            "theta2_rad": round(float(self.theta2), 4),
+            "theta1_deg": round(float(np.rad2deg(self.theta1)), 2),
+            "theta2_deg": round(float(np.rad2deg(self.theta2)), 2),
+            "x0": [round(float(v), 4) for v in self.x0],
+        }
+
+
+def get_parking_backing_goal(env_config: Env) -> tuple[float, float, float, float]:
+    """
+    Compute a verified collision-free backing-in goal pose `(x, y, theta1, theta2)`
+    for `Env(case="parking")` target spaces (`[3, 11]` by default).
+
+    With heading `+pi/2` (tractor facing upward out of the bay, backing trailer in),
+    placing the tractor rear axle at `upper_target_y - 2.0` (`y = -3.5` for default
+    `target_spaces = [3, 11]`) centers the 11.4 m tractor-trailer cleanly inside the
+    combined 14 m vertical bay (`y in [-12, +2]`) with ~1.25 m clearance to all walls
+    and adjacent parked vehicles.
+    """
+    pc = env_config.parking_config
+    target_spaces = pc.get("target_spaces", [3, 11])
+    target_positions = [env_config.get_parking_space_center(s) for s in target_spaces]
+    target_x = float(np.mean([pos[0] for pos in target_positions]))
+    upper_target_y = float(max(pos[1] for pos in target_positions))
+    goal_y = upper_target_y - 2.0
+    return target_x, goal_y, float(np.pi / 2.0), float(np.pi / 2.0)
+
+
+def sample_parking_initial_poses(
+    num_poses: int,
+    pose_seed: int = 42,
+    dt: float = 0.25,
+    H: int = 50,
+    min_clearance: float = 0.25,
+    max_attempts: int = 5000,
+) -> list[InitialPoseConfig]:
+    """
+    Sample `num_poses` valid, collision-free, jackknife-free initial poses in the
+    parking lot aisle following `tests/stat_mbd.py::sample_initial_conditions`:
+
+      - `dx ~ Uniform(-12.0, 12.0)` [m] relative to target parking bay center
+      - `dy ~ Uniform(2.0, 7.0)` [m] above the parking bay entrance line
+      - `theta1 ~ Uniform(-pi/10, pi/10)` (50%) or `Uniform(pi - pi/10, pi + pi/10)` (50%)
+      - `theta2 = theta1 + Uniform(-pi/10, pi/10)`
+
+    Each candidate is validated against obstacle collisions, hitch-angle bounds,
+    workspace bounds, and a minimum obstacle clearance floor (`min_clearance`).
+    """
+    rng = np.random.default_rng(int(pose_seed))
+    env_config = Env(width=32.0, height=32.0, case="parking")
+    temp_env = mbd.envs.get_env(
+        "acc_tt2d",
+        case="parking",
+        env_config=env_config,
+        dt=dt,
+        H=H,
+        motion_preference=-1,
+    )
+    obs_c_np = np.asarray(temp_env.obs_circles, dtype=np.float64)
+    obs_r_np = np.asarray(temp_env.obs_rectangles, dtype=np.float64)
+
+    poses: list[InitialPoseConfig] = []
+    attempts = 0
+    while len(poses) < num_poses and attempts < max_attempts:
+        attempts += 1
+        dx = float(rng.uniform(-12.0, 12.0))
+        dy = float(rng.uniform(2.0, 7.0))
+        if float(rng.random()) < 0.5:
+            theta1 = float(rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+        else:
+            theta1 = float(rng.uniform(np.pi - np.pi / 10.0, np.pi + np.pi / 10.0))
+        theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+
+        temp_env.set_init_pos(dx=dx, dy=dy, theta1=theta1, theta2=theta2)
+        x0_jnp = temp_env.x0
+        x0_4d = x0_jnp[:4]
+        x0_np = np.asarray(x0_jnp, dtype=np.float64)
+
+        # Ensure vehicle starts inside the parking lot aisle and clear of obstacles & jackknifing
+        if not (-15.5 <= float(x0_np[0]) <= 15.5 and -13.0 <= float(x0_np[1]) <= 14.0):
+            continue
+        if bool(temp_env.check_obstacle_collision(x0_4d, temp_env.obs_circles, temp_env.obs_rectangles)):
+            continue
+        if bool(temp_env.check_hitch_violation(x0_4d)):
+            continue
+        clr = compute_min_obstacle_clearance_np(temp_env, x0_np, obs_c=obs_c_np, obs_r=obs_r_np)
+        if clr < min_clearance:
+            continue
+
+        poses.append(
+            InitialPoseConfig(
+                pose_id=len(poses),
+                dx=dx,
+                dy=dy,
+                theta1=theta1,
+                theta2=theta2,
+                x0=tuple(float(v) for v in x0_np),
+            )
+        )
+
+    if len(poses) < num_poses:
+        raise RuntimeError(
+            f"Only sampled {len(poses)}/{num_poses} valid parking initial poses in {max_attempts} attempts."
+        )
+    return poses
+
+
 def build_scaled_benchmark_env(
     level: int,
     scale: float,
@@ -188,9 +323,63 @@ def build_scaled_benchmark_env(
     enable_robust_shielding: bool = False,
     r_tube: float | np.ndarray = 0.0,
     b_hitch: float | np.ndarray = 0.0,
+    env_mode: str = "parking",
+    init_pose: InitialPoseConfig | None = None,
 ) -> Any:
-    """Build the standard `AccTractorTrailer2d` navigation environment with scaled perturbations."""
+    """
+    Build an `AccTractorTrailer2d` benchmark environment with scaled perturbations.
+
+    - `env_mode="parking"` (default): Standard parking lot (`Env(case="parking")`)
+      backing into target spaces `[3, 11]` (`motion_preference=-1`, `goal_theta=+pi/2`),
+      initialized from `init_pose` (or a default aisle pose if `init_pose is None`).
+    - `env_mode="navigation"`: Legacy custom navigation obstacle environment.
+    """
     p = scaled_perturbation_params(level, scale)
+
+    if env_mode == "parking":
+        env_config = Env(width=32.0, height=32.0, case="parking")
+        env = mbd.envs.get_env(
+            "acc_tt2d",
+            case="parking",
+            env_config=env_config,
+            dt=dt,
+            H=H,
+            motion_preference=-1,
+            reward_threshold=50.0,
+            max_w_theta=0.5,
+            hitch_angle_weight=0.01,
+            terminal_reward_threshold=20.0,
+            terminal_reward_weight=5.0,
+            steering_weight=0.01,
+            preference_penalty_weight=0.5,
+            perturbation_level=p["effective_level"],
+            perturbation_seed=perturbation_seed,
+            control_noise_std=p["control_noise_std"],
+            param_uncertainty_std=p["param_uncertainty_std"],
+            non_gaussian_dist=p["non_gaussian_dist"],
+            non_gaussian_df=p["non_gaussian_df"],
+            state_disturbance_scale=p["state_disturbance_scale"],
+            enable_robust_shielding=enable_robust_shielding,
+            tube_obstacle_margin=r_tube,
+            tube_hitch_margin=b_hitch,
+        )
+        if init_pose is not None:
+            env.set_init_pos(
+                dx=init_pose.dx,
+                dy=init_pose.dy,
+                theta1=init_pose.theta1,
+                theta2=init_pose.theta2,
+            )
+        else:
+            env.set_init_pos(dx=8.0, dy=5.0, theta1=0.0, theta2=0.0)
+
+        gx, gy, gth1, gth2 = get_parking_backing_goal(env_config)
+        env.set_goal_pos(x=gx, y=gy, theta1=gth1, theta2=gth2)
+        return env
+
+    if env_mode != "navigation":
+        raise ValueError(f"Unsupported env_mode={env_mode!r}; expected 'parking' or 'navigation'.")
+
     env_config = Env(width=32.0, height=32.0, case="navigation")
     env = mbd.envs.get_env(
         "acc_tt2d",
@@ -421,6 +610,7 @@ def plot_perturbation_sweep_main(
     scales: list[float],
     variants: list[str],
     out_dir: Path,
+    scenario_label: str = "Parking Lot Backing-In",
 ) -> list[Path]:
     """
     Generate `perturbation_sweep_main.{png,pdf,svg}`: a 3 x len(levels) multi-panel grid.
@@ -659,7 +849,7 @@ def plot_perturbation_sweep_main(
         bbox_to_anchor=(0.5, -0.01),
     )
     fig.suptitle(
-        "Perturbation-Magnitude Robustness Sweep — AccTractorTrailer2d (Baseline vs. RMPS)",
+        f"Perturbation-Magnitude Robustness Sweep — AccTractorTrailer2d ({scenario_label})",
         fontweight="bold",
         y=0.995,
     )
@@ -676,6 +866,7 @@ def plot_safety_vs_success_tradeoff(
     scales: list[float],
     variants: list[str],
     out_dir: Path,
+    scenario_label: str = "Parking Lot Backing-In",
 ) -> list[Path]:
     """
     Generate `safety_vs_success_tradeoff.{png,pdf,svg}`:
@@ -824,7 +1015,7 @@ def plot_safety_vs_success_tradeoff(
         bbox_to_anchor=(0.5, -0.02),
     )
     fig.suptitle(
-        r"Safety vs. Task Success Tradeoff Across Perturbation Scale $\alpha$ (Marker Size Increases with $\alpha$)",
+        rf"Safety vs. Task Success Tradeoff ({scenario_label}) — Marker Size Increases with $\alpha$",
         fontweight="bold",
         y=0.995,
     )
@@ -833,6 +1024,15 @@ def plot_safety_vs_success_tradeoff(
     saved = _save_multi_format(fig, out_dir / "safety_vs_success_tradeoff")
     plt.close(fig)
     return saved
+
+
+def _format_scenario_label(meta: dict[str, Any]) -> str:
+    env_mode = str(meta.get("env_mode", "navigation"))
+    if env_mode == "parking":
+        if bool(meta.get("fixed_init", False)):
+            return "Parking Lot Backing-In, Fixed Initial Pose"
+        return "Parking Lot Backing-In, Varied Initial Poses"
+    return "Navigation Scenario"
 
 
 def generate_all_plots(payload: dict[str, Any], out_dir: Path) -> list[Path]:
@@ -844,10 +1044,19 @@ def generate_all_plots(payload: dict[str, Any], out_dir: Path) -> list[Path]:
     levels = [int(lv) for lv in meta.get("levels", sorted({int(r["level"]) for r in summary_rows}))]
     scales = [float(sc) for sc in meta.get("scales", sorted({float(r["scale"]) for r in summary_rows}))]
     variants = [str(v) for v in meta.get("variants", list(dict.fromkeys(r["variant"] for r in summary_rows)))]
+    scenario_label = _format_scenario_label(meta)
 
     saved_files: list[Path] = []
-    saved_files.extend(plot_perturbation_sweep_main(summary_rows, levels, scales, variants, out_dir))
-    saved_files.extend(plot_safety_vs_success_tradeoff(summary_rows, levels, scales, variants, out_dir))
+    saved_files.extend(
+        plot_perturbation_sweep_main(
+            summary_rows, levels, scales, variants, out_dir, scenario_label=scenario_label
+        )
+    )
+    saved_files.extend(
+        plot_safety_vs_success_tradeoff(
+            summary_rows, levels, scales, variants, out_dir, scenario_label=scenario_label
+        )
+    )
     return saved_files
 
 
@@ -881,13 +1090,48 @@ def main() -> None:
         default=["baseline", "rmps_replan"],
         help="Controller variants to compare (default: baseline rmps_replan)",
     )
-    parser.add_argument("--num-seeds", type=int, default=5, help="Number of seeds per (level, scale) point")
+    parser.add_argument(
+        "--env-mode",
+        type=str,
+        choices=["parking", "navigation"],
+        default="parking",
+        help="Benchmark scenario: 'parking' (backing into parking space, default) or 'navigation' (legacy)",
+    )
+    parser.add_argument(
+        "--pose-seed",
+        type=int,
+        default=None,
+        help="RNG seed for sampling varied initial parking poses (default: 42, or random when --random-seeds is set)",
+    )
+    parser.add_argument(
+        "--fixed-init",
+        action="store_true",
+        help="Use a single fixed initial pose instead of sampling a distinct pose per seed in parking mode",
+    )
+    parser.add_argument(
+        "--pos-tol",
+        type=float,
+        default=2.0,
+        help="Goal position tolerance [m] for goal_reached evaluation (default: 2.0)",
+    )
+    parser.add_argument(
+        "--ang-tol",
+        type=float,
+        default=0.75,
+        help="Goal heading tolerance [rad] for goal_reached evaluation (default: 0.75)",
+    )
+    parser.add_argument("--num-seeds", type=int, default=5, help="Number of seeds (and initial poses) per (level, scale)")
     parser.add_argument(
         "--seed-list",
         type=int,
         nargs="+",
         default=None,
-        help="Explicit planner/episode seed list (overrides --num-seeds)",
+        help="Explicit planner/episode seed list (overrides --num-seeds and --random-seeds)",
+    )
+    parser.add_argument(
+        "--random-seeds",
+        action="store_true",
+        help="Randomly generate planner/episode seeds (and --pose-seed if unset) from OS entropy each run",
     )
     parser.add_argument("--Nsample", type=int, default=800, help="Safe-MPD diffusion sample count")
     parser.add_argument("--Ndiffuse", type=int, default=25, help="Safe-MPD diffusion steps")
@@ -941,8 +1185,40 @@ def main() -> None:
     need_baseline = "baseline" in variants
     need_tube = any(v != "baseline" for v in variants)
 
-    plan_seeds = list(args.seed_list) if args.seed_list is not None else [42 + i for i in range(args.num_seeds)]
+    entropy_rng = np.random.default_rng() if args.random_seeds else None
+    if args.seed_list is not None:
+        plan_seeds = list(args.seed_list)
+    elif args.random_seeds:
+        assert entropy_rng is not None
+        plan_seeds = [int(s) for s in entropy_rng.choice(np.arange(1, 1_000_000), size=args.num_seeds, replace=False)]
+    else:
+        plan_seeds = [42 + i for i in range(args.num_seeds)]
     n_seeds = len(plan_seeds)
+
+    if args.pose_seed is not None:
+        pose_seed = int(args.pose_seed)
+    elif args.random_seeds:
+        assert entropy_rng is not None
+        pose_seed = int(entropy_rng.integers(1, 1_000_000))
+    else:
+        pose_seed = 42
+
+    env_case = "parking" if args.env_mode == "parking" else "navigation"
+    motion_pref = -1 if args.env_mode == "parking" else 0
+
+    # Sample varied collision- and jackknife-free parking initial poses (paired per seed)
+    initial_poses: list[InitialPoseConfig | None]
+    if args.env_mode == "parking" and not args.fixed_init:
+        initial_poses = list(
+            sample_parking_initial_poses(
+                num_poses=n_seeds,
+                pose_seed=pose_seed,
+                dt=args.dt,
+                H=args.horizon,
+            )
+        )
+    else:
+        initial_poses = [None] * n_seeds
 
     out_dir = Path(args.out_dir)
     if not out_dir.is_absolute():
@@ -952,10 +1228,29 @@ def main() -> None:
 
     print("=" * 158)
     print(
-        f"Perturbation-Magnitude Sweep | levels={levels} | scales={scales} | variants={variants} | "
-        f"seeds={plan_seeds} | Nsample={args.Nsample}, Ndiffuse={args.Ndiffuse}, tube_mode={args.tube_mode}"
+        f"Perturbation-Magnitude Sweep | env={args.env_mode} (fixed_init={args.fixed_init}) | "
+        f"levels={levels} | scales={scales} | variants={variants} | "
+        f"seeds={plan_seeds} (random={args.random_seeds}, pose_seed={pose_seed}) | "
+        f"Nsample={args.Nsample}, Ndiffuse={args.Ndiffuse}, "
+        f"pos_tol={args.pos_tol}, ang_tol={args.ang_tol}, tube_mode={args.tube_mode}"
     )
     print("=" * 158)
+
+    if args.env_mode == "parking" and not args.fixed_init:
+        print(f"Sampled Parking Initial Poses (pose_seed={pose_seed}, stat_mbd.py distribution):")
+        print(
+            f"  {'Pose':<5} | {'Seed':>5} | {'dx [m]':>8} | {'dy [m]':>7} | "
+            f"{'th1 [deg]':>10} | {'th2 [deg]':>10} | {'x0 (px, py)':>18}"
+        )
+        print("  " + "-" * 78)
+        for s_idx, (p_seed, pose) in enumerate(zip(plan_seeds, initial_poses)):
+            assert pose is not None
+            print(
+                f"  P{s_idx:<4} | {p_seed:>5} | {pose.dx:>8.2f} | {pose.dy:>7.2f} | "
+                f"{np.rad2deg(pose.theta1):>10.1f} | {np.rad2deg(pose.theta2):>10.1f} | "
+                f"({pose.x0[0]:>6.2f}, {pose.x0[1]:>6.2f})"
+            )
+        print("-" * 158, flush=True)
 
     # 1. Calibrate / load scaled disturbance tubes
     tubes: dict[tuple[int, float], dict[str, Any]] = {}
@@ -989,11 +1284,12 @@ def main() -> None:
                 print(f"  L{lv:<5} | {sc:>6.2f} | {max_r:>14.4f} | {max_b_deg:>17.2f}")
         print("-" * 158, flush=True)
 
-    # 2. Precompute unshielded baseline nominal plans ONCE per seed (shared across all levels & scales)
+    # 2. Precompute unshielded baseline nominal plans ONCE per seed/pose (shared across all levels & scales)
     baseline_plans: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     if need_baseline:
         clear_jit_cache()
         for s_idx, p_seed in enumerate(plan_seeds):
+            pose = initial_poses[s_idx]
             env_b = build_scaled_benchmark_env(
                 level=1,
                 scale=0.0,
@@ -1001,10 +1297,13 @@ def main() -> None:
                 dt=args.dt,
                 H=args.horizon,
                 enable_robust_shielding=False,
+                env_mode=args.env_mode,
+                init_pose=pose,
             )
             cfg_b = MBDConfig(
                 env_name="acc_tt2d",
-                case="navigation",
+                case=env_case,
+                motion_preference=motion_pref,
                 seed=p_seed,
                 Nsample=args.Nsample,
                 Hsample=args.horizon,
@@ -1051,7 +1350,13 @@ def main() -> None:
                 else:
                     clear_jit_cache()
                     for s_idx, p_seed in enumerate(plan_seeds):
-                        ep_seed = p_seed if args.seed_list is not None else (100 + 17 * s_idx + 1000 * lv)
+                        pose = initial_poses[s_idx]
+                        if args.seed_list is not None:
+                            ep_seed = p_seed
+                        elif args.random_seeds:
+                            ep_seed = int(p_seed + 1000 * lv)
+                        else:
+                            ep_seed = 100 + 17 * s_idx + 1000 * lv
                         env_t = build_scaled_benchmark_env(
                             level=lv,
                             scale=sc,
@@ -1061,10 +1366,13 @@ def main() -> None:
                             enable_robust_shielding=True,
                             r_tube=r_tube_arr,
                             b_hitch=b_hitch_arr,
+                            env_mode=args.env_mode,
+                            init_pose=pose,
                         )
                         cfg_t = MBDConfig(
                             env_name="acc_tt2d",
-                            case="navigation",
+                            case=env_case,
+                            motion_preference=motion_pref,
                             seed=p_seed,
                             Nsample=args.Nsample,
                             Hsample=args.horizon,
@@ -1093,7 +1401,13 @@ def main() -> None:
                 ep_results: list[dict[str, Any]] = []
 
                 for s_idx, p_seed in enumerate(plan_seeds):
-                    ep_seed = p_seed if args.seed_list is not None else (100 + 17 * s_idx + 1000 * lv)
+                    pose = initial_poses[s_idx]
+                    if args.seed_list is not None:
+                        ep_seed = p_seed
+                    elif args.random_seeds:
+                        ep_seed = int(p_seed + 1000 * lv)
+                    else:
+                        ep_seed = 100 + 17 * s_idx + 1000 * lv
                     env = build_scaled_benchmark_env(
                         level=lv,
                         scale=sc,
@@ -1103,10 +1417,13 @@ def main() -> None:
                         enable_robust_shielding=use_tube,
                         r_tube=r_arg,
                         b_hitch=b_arg,
+                        env_mode=args.env_mode,
+                        init_pose=pose,
                     )
                     cfg = MBDConfig(
                         env_name="acc_tt2d",
-                        case="navigation",
+                        case=env_case,
+                        motion_preference=motion_pref,
                         seed=p_seed,
                         Nsample=args.Nsample,
                         Hsample=args.horizon,
@@ -1140,6 +1457,8 @@ def main() -> None:
                         enable_replanning=use_replan,
                         enable_nmpc_shield=use_nmpc,
                         use_delay_compensation=use_nmpc,
+                        pos_tol=args.pos_tol,
+                        ang_tol=args.ang_tol,
                         episode_seed=ep_seed,
                         initial_plan=init_p,
                         save_dir=None,
@@ -1164,6 +1483,8 @@ def main() -> None:
                             "variant": variant,
                             "plan_seed": p_seed,
                             "episode_seed": ep_seed,
+                            "pose_id": s_idx if pose is not None else None,
+                            "init_pose": pose.to_dict() if pose is not None else None,
                             "outcome": outcome,
                             "safe_success": safe_ok,
                             "goal_reached": bool(res["goal_reached"]),
@@ -1250,6 +1571,14 @@ def main() -> None:
     # 4. Save structured JSON and CSV results
     payload: dict[str, Any] = {
         "metadata": {
+            "env_mode": args.env_mode,
+            "motion_preference": motion_pref,
+            "fixed_init": bool(args.fixed_init),
+            "random_seeds": bool(args.random_seeds),
+            "pose_seed": int(pose_seed),
+            "pos_tol": float(args.pos_tol),
+            "ang_tol": float(args.ang_tol),
+            "initial_poses": [p.to_dict() for p in initial_poses if p is not None],
             "levels": levels,
             "scales": scales,
             "variants": variants,
