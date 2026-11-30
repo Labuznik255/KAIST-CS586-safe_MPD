@@ -392,6 +392,7 @@ def build_scaled_benchmark_env(
     cone_discount_gamma: float = 0.92,
     cone_min_scale: float = 0.0,
     terminal_heading_weight: float = 0.0,
+    terminal_velocity_weight: float = 0.0,
 ) -> Any:
     """
     Build an `AccTractorTrailer2d` benchmark environment with scaled perturbations.
@@ -418,6 +419,7 @@ def build_scaled_benchmark_env(
             terminal_reward_threshold=20.0,
             terminal_reward_weight=5.0,
             terminal_heading_weight=terminal_heading_weight,
+            terminal_velocity_weight=terminal_velocity_weight,
             steering_weight=0.01,
             preference_penalty_weight=0.5,
             perturbation_level=p["effective_level"],
@@ -459,6 +461,7 @@ def build_scaled_benchmark_env(
         dt=dt,
         H=H,
         terminal_heading_weight=terminal_heading_weight,
+        terminal_velocity_weight=terminal_velocity_weight,
         perturbation_level=p["effective_level"],
         perturbation_seed=perturbation_seed,
         control_noise_std=p["control_noise_std"],
@@ -1284,6 +1287,12 @@ def main() -> None:
         help="Opt-in heading-alignment weight in terminal reward (0.0 = legacy position-only; e.g., 0.6-0.8 strongly penalizes nose-first entry)",
     )
     parser.add_argument(
+        "--terminal-velocity-weight",
+        type=float,
+        default=0.15,
+        help="Proximity-gated terminal speed damping weight for AccTractorTrailer2d (default: 0.15; 0.0 = disabled)",
+    )
+    parser.add_argument(
         "--pose-seed",
         type=int,
         default=None,
@@ -1327,7 +1336,7 @@ def main() -> None:
     )
     parser.add_argument("--Nsample", type=int, default=800, help="Safe-MPD diffusion sample count")
     parser.add_argument("--Ndiffuse", type=int, default=25, help="Safe-MPD diffusion steps")
-    parser.add_argument("--horizon", type=int, default=50, help="Safe-MPD planning horizon H")
+    parser.add_argument("--horizon", type=int, default=65, help="Safe-MPD planning horizon H (default: 65 for AccTractorTrailer2d)")
     parser.add_argument("--dt", type=float, default=0.25, help="Simulation timestep [s]")
     parser.add_argument("--max-steps", type=int, default=150, help="Max closed-loop steps per episode")
     parser.add_argument("--max-replans", type=int, default=5, help="Max online Safe-MPD replans per episode")
@@ -1447,6 +1456,7 @@ def main() -> None:
         raise ValueError(f"--cone-min-scale must be in [0, 1]; got {cone_min_scale}")
 
     terminal_heading_weight = max(0.0, float(args.terminal_heading_weight))
+    terminal_velocity_weight = max(0.0, float(args.terminal_velocity_weight))
 
     # Sample varied collision- and jackknife-free parking initial poses (paired per seed)
     initial_poses: list[InitialPoseConfig | None]
@@ -1479,8 +1489,9 @@ def main() -> None:
         f"Perturbation-Magnitude Sweep | env={args.env_mode} (fixed_init={args.fixed_init}, pose_mode={args.pose_mode}) | "
         f"levels={levels} | scales={scales} | variants={variants} | "
         f"seeds={plan_seeds} (random={args.random_seeds}, pose_seed={pose_seed}) | "
-        f"Nsample={args.Nsample}, Ndiffuse={args.Ndiffuse}, term_hdg_w={terminal_heading_weight:g}, "
-        f"pos_tol={args.pos_tol}, ang_tol={args.ang_tol}, tube_mode={args.tube_mode}, "
+        f"Nsample={args.Nsample}, Ndiffuse={args.Ndiffuse}, H={args.horizon}, "
+        f"term_hdg_w={terminal_heading_weight:g}, term_vel_w={terminal_velocity_weight:g}, "
+        f"pos_tol={args.pos_tol}, ang_tol={args.ang_tol}, v_tol={args.v_tol}, tube_mode={args.tube_mode}, "
         f"{cone_str}, save_episodes={args.save_episodes}"
     )
     print("=" * 158)
@@ -1549,6 +1560,7 @@ def main() -> None:
                 env_mode=args.env_mode,
                 init_pose=pose,
                 terminal_heading_weight=terminal_heading_weight,
+                terminal_velocity_weight=terminal_velocity_weight,
             )
             cfg_b = MBDConfig(
                 env_name="acc_tt2d",
@@ -1561,6 +1573,7 @@ def main() -> None:
                 dt=args.dt,
                 enable_robust_shielding=False,
                 terminal_heading_weight=terminal_heading_weight,
+                terminal_velocity_weight=terminal_velocity_weight,
             )
             baseline_plans[s_idx] = SafeMPDPlanner(cfg_b, env_b).plan(np.asarray(env_b.x0), np.asarray(env_b.xg))
 
@@ -1634,6 +1647,7 @@ def main() -> None:
                             cone_discount_gamma=cone_gamma,
                             cone_min_scale=cone_min_scale,
                             terminal_heading_weight=terminal_heading_weight,
+                            terminal_velocity_weight=terminal_velocity_weight,
                         )
                         cfg_t = MBDConfig(
                             env_name="acc_tt2d",
@@ -1651,6 +1665,7 @@ def main() -> None:
                             cone_discount_gamma=cone_gamma,
                             cone_min_scale=cone_min_scale,
                             terminal_heading_weight=terminal_heading_weight,
+                            terminal_velocity_weight=terminal_velocity_weight,
                         )
                         plan_t = SafeMPDPlanner(cfg_t, env_t).plan(
                             np.asarray(env_t.x0), np.asarray(env_t.xg)
@@ -1693,6 +1708,7 @@ def main() -> None:
                         cone_discount_gamma=cone_gamma,
                         cone_min_scale=cone_min_scale,
                         terminal_heading_weight=terminal_heading_weight,
+                        terminal_velocity_weight=terminal_velocity_weight,
                     )
                     cfg = MBDConfig(
                         env_name="acc_tt2d",
@@ -1720,6 +1736,7 @@ def main() -> None:
                         cone_discount_gamma=cone_gamma,
                         cone_min_scale=cone_min_scale,
                         terminal_heading_weight=terminal_heading_weight,
+                        terminal_velocity_weight=terminal_velocity_weight,
                     )
                     planner = SafeMPDPlanner(cfg, env)
                     nmpc_backup = RobustNMPCBackup(env, T_bak=12, v_eps=0.05)
@@ -1887,6 +1904,7 @@ def main() -> None:
             "pose_mode": args.pose_mode,
             "motion_preference": motion_pref,
             "terminal_heading_weight": terminal_heading_weight,
+            "terminal_velocity_weight": terminal_velocity_weight,
             "fixed_init": bool(args.fixed_init),
             "random_seeds": bool(args.random_seeds),
             "pose_seed": int(pose_seed),

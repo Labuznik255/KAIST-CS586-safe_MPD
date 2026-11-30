@@ -100,6 +100,7 @@ class MBDConfig:
     terminal_reward_threshold: float = 20.0  # position error threshold for terminal reward
     terminal_reward_weight: float = 5.0  # weight for terminal reward at final state
     terminal_heading_weight: float = 0.0  # opt-in heading alignment weight in terminal reward (0.0 = legacy pure position)
+    terminal_velocity_weight: float = 0.0  # opt-in proximity-gated terminal speed damping for AccTractorTrailer2d (0.0 = legacy)
     # reward shaping parameters
     d_thr_factor: float = 1.0  # multiplier for distance threshold (multiplied by rig length)
     k_switch: float = 2.5  # slope of logistic switch for position/heading reward blending
@@ -210,6 +211,7 @@ def dict_to_config_obj(config_dict):
         terminal_reward_threshold=float(config_dict.get("terminal_reward_threshold", 10.0)),
         terminal_reward_weight=float(config_dict.get("terminal_reward_weight", 1.0)),
         terminal_heading_weight=float(config_dict.get("terminal_heading_weight", 0.0)),
+        terminal_velocity_weight=float(config_dict.get("terminal_velocity_weight", 0.0)),
         ref_pos_weight=float(config_dict.get("ref_pos_weight", 0.3)),
         ref_theta1_weight=float(config_dict.get("ref_theta1_weight", 0.5)),
         ref_theta2_weight=float(config_dict.get("ref_theta2_weight", 0.2)),
@@ -360,6 +362,7 @@ def run_diffusion(args=None, env=None, x_init=None):
         round(float(getattr(env, "cone_discount_gamma", 0.92)), 6),
         round(float(getattr(env, "cone_min_scale", 0.0)), 6),
         round(float(getattr(env, "terminal_heading_weight", 0.0)), 6),
+        round(float(getattr(env, "terminal_velocity_weight", 0.0)), 6),
         round(float(getattr(env, "_r_geom_floor", 0.0)), 6),
         round(float(getattr(env, "_r_margin_step0", 0.0)), 6),
         round(float(getattr(env, "_b_margin_step0", 0.0)), 6),
@@ -1042,6 +1045,7 @@ if __name__ == "__main__":
         terminal_reward_threshold=config.terminal_reward_threshold,
         terminal_reward_weight=config.terminal_reward_weight,
         terminal_heading_weight=config.terminal_heading_weight,
+        terminal_velocity_weight=config.terminal_velocity_weight,
         ref_pos_weight=config.ref_pos_weight,
         ref_theta1_weight=config.ref_theta1_weight,
         ref_theta2_weight=config.ref_theta2_weight,

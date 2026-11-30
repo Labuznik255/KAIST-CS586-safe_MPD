@@ -616,8 +616,14 @@ def run_rmps_episode(
         active_backup = True
         return nmpc_backup.step(x_eval), True
 
-    # Open-loop variants run for the exact planned horizon len(u_plan); RMPS runs up to max_steps
-    effective_max_steps = min(max_steps, len(u_plan)) if not enable_nmpc_shield else max_steps
+    # Open-loop variants run the planned horizon `len(u_plan)` plus a short post-horizon
+    # deadbeat braking tail (matching Safe-MPD's certified braking rollout) so plans that
+    # reach the goal mid-deceleration on step H can finish braking to a stop.
+    if not enable_nmpc_shield:
+        n_brake_tail = int(getattr(env, "_robust_max_rollout_steps", 8)) + 2
+        effective_max_steps = min(max_steps, len(u_plan) + n_brake_tail)
+    else:
+        effective_max_steps = max_steps
 
     t_dec0 = time.perf_counter()
     u_apply, is_intervened = _decide_rmps_control(x0, r_tube_eval, b_hitch_eval)
@@ -657,6 +663,11 @@ def run_rmps_episode(
         if reached:
             goal_reached = True
             termination_reason = "goal"
+            computation_times.append((time.perf_counter() - step_t0) + (t_dec0_elapsed if k == 0 else 0.0))
+            break
+
+        # Clean exit for open-loop variants once planned horizon is exhausted and vehicle has stopped
+        if not enable_nmpc_shield and plan_step >= len(u_plan) and abs(float(x_real[4])) <= nmpc_backup.v_eps:
             computation_times.append((time.perf_counter() - step_t0) + (t_dec0_elapsed if k == 0 else 0.0))
             break
 

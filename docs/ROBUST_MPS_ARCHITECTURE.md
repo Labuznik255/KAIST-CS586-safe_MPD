@@ -134,7 +134,7 @@ When `enable_robust_shielding=True`, Safe-MPD plans directly inside the tightene
 2. **Closed-Loop TV-LQR Nominal Tracking (`_compute_tvlqr_gains_np`)**:
    - Computes exact analytic-Jacobian TV-LQR feedback gains $K_{\text{plan}}[t]$ in pure NumPy (`< 0.5 ms`, matching Stage 1 calibration) after every initial plan and replan.
    - At each nominal step, proposes $u_{\text{mpd}} = \text{clip}(u_{\text{plan}}[t] + K_{\text{plan}}[t]\, \text{wrap}(x_{\text{real}} - x_{\text{plan}}[t]), -1, 1)$ when tracking within reasonable error bounds (falling back to open-loop $u_{\text{plan}}[t]$ if the feedback correction fails recoverability).
-   - *Note*: Unshielded variants (`baseline`, `tube_only`, where `enable_nmpc_shield=False`) remain strictly open-loop so comparative benchmarks are fair.
+   - *Note*: Unshielded variants (`baseline`, `tube_only`, where `enable_nmpc_shield=False`) remain strictly open-loop with a short post-horizon deadbeat braking tail (`len(u_plan) + n_brake_tail`, stopping once `goal_reached` or `|v| <= v_eps`) so plans that arrive in the bay mid-deceleration on step $H$ can execute Safe-MPD's certified braking rollout fairly.
 3. **One-Step Recoverability Monitor & Buffer-Escape Adaptation (`_decide_rmps_control`)**:
    - Always evaluates from the true measured state `x_real` (`x_after = f_nom(x_real, u_mpd)`).
    - Uses a fast clearance check when tightly on-path far from obstacles; otherwise calls `nmpc_backup.is_recoverable(x_after, r_eff, b_eff)`.

@@ -71,6 +71,7 @@ $$d(k) = \max\left(d_{\min},\; \gamma^k\right), \quad \gamma \in (0, 1]\; (\text
 - `--env-mode {parking,navigation}` (default `parking`)
 - `--pose-mode {stat_mbd,backing}` (default `stat_mbd`): Unfiltered `stat_mbd.py` pose distribution vs. realistic backing-in initial orientations
 - `--terminal-heading-weight` (default `0.0`): Opt-in heading alignment weight in `get_terminal_reward` (e.g., `0.8` to suppress nose-first entry)
+- `--terminal-velocity-weight` (default `0.15`): Proximity-gated terminal speed damping weight in `AccTractorTrailer2d.get_terminal_reward` (`0.0` disables)
 - `--pose-seed` (default `42`, or random when `--random-seeds` is passed): RNG seed for sampling varied parking initial poses
 - `--fixed-init`: Disable multi-pose sampling and evaluate a single fixed initial pose
 - `--pos-tol` (default `2.0`), `--ang-tol` (default `0.75`), `--v-tol` (default `0.75`): Goal-reached tolerances passed to `run_rmps_episode`
@@ -78,7 +79,7 @@ $$d(k) = \max\left(d_{\min},\; \gamma^k\right), \quad \gamma \in (0, 1]\; (\text
 - `--levels` (default `1 2 3`)
 - `--variants` (default `baseline rmps_replan`)
 - `--num-seeds` (default `5`) / `--seed-list` (explicit seed override) / `--random-seeds` (draw fresh random planner/episode seeds and random `--pose-seed` from OS entropy each run; the generated seeds are printed and saved in `sweep_results.json` metadata for later reproduction)
-- `--Nsample` (default `800`), `--Ndiffuse` (default `25`), `--horizon` (default `50`), `--dt` (default `0.25`)
+- `--Nsample` (default `800`), `--Ndiffuse` (default `25`), `--horizon` (default `65`), `--dt` (default `0.25`)
 - `--max-steps` (default `150`), `--max-replans` (default `5`)
 - `--tube-mode {calibrate,scale}` (default `calibrate`), `--tube-N-mc` (default `1000`), `--recalibrate`
 - `--discounted-cone`: Enable opt-in exponentially discounted uncertainty cone along rollout & NMPC horizons

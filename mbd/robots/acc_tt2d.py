@@ -28,6 +28,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
         # Add acceleration-specific parameters with reasonable defaults
         self.a_max = kwargs.pop('a_max', 2.0)  # maximum acceleration [m/s²]
         self.omega_max = kwargs.pop('omega_max', 1.0)  # maximum steering rate [rad/s]
+        self.terminal_velocity_weight = max(0.0, float(kwargs.pop('terminal_velocity_weight', 0.0)))
         
         # Initialize parent class
         super().__init__(**kwargs)
@@ -680,8 +681,28 @@ class AccTractorTrailer2d(TractorTrailer2d):
         return super().get_reward(q[:4])
     
     def get_terminal_reward(self, q):
-        """Calculate terminal reward using parent method with 4D state slicing."""
-        return super().get_terminal_reward(q[:4])
+        """
+        Calculate terminal reward using parent 4D position/heading reward plus optional
+        proximity-gated terminal speed damping (`self.terminal_velocity_weight`, default 0.0).
+        """
+        r_base = super().get_terminal_reward(q[:4])
+        if self.terminal_velocity_weight > 0.0:
+            px, py, theta1, _ = q[:4]
+            tractor_pos = jnp.array([px + self.l1 * jnp.cos(theta1), py + self.l1 * jnp.sin(theta1)])
+            trailer_pos = self.get_trailer_position(q[:4])
+            trailer_goal = self.get_trailer_position(self.xg[:4])
+            use_tractor_tracking = (self.motion_preference == 1) | (self.motion_preference == 2)
+            d_pos = jnp.where(
+                use_tractor_tracking,
+                jnp.linalg.norm(tractor_pos - self.xg[:2]),
+                jnp.linalg.norm(trailer_pos - trailer_goal),
+            )
+            # Only damp speed near the goal (d_pos < ~4 m) so aisle speed is never penalized
+            prox_gate = jnp.exp(-((d_pos / 3.0) ** 2))
+            v_norm = jnp.clip(jnp.abs(q[4]) / jnp.maximum(self.v_max, 1e-4), 0.0, 1.0)
+            w_v = jnp.clip(jnp.float32(self.terminal_velocity_weight), 0.0, 0.5)
+            r_base = r_base * (1.0 - w_v * prox_gate * (v_norm ** 2))
+        return r_base
 
     @property
     def action_size(self):
