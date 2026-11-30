@@ -124,9 +124,10 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_mag
   --scales 0.0 0.5 1.0 --levels 1 2 3 --num-seeds 3 --Nsample 800 --Ndiffuse 25 \
   --out-dir results/perturbation_sweep_parking_smoke
 
-# Full GPU sweep on virtualized NVIDIA GRID A100D-20C (VMM disabled)
+# Full GPU sweep on virtualized NVIDIA GRID A100D-20C (VMM disabled) with opt-in discounted uncertainty cone
 XLA_FLAGS="--xla_gpu_experimental_vmm_disabled" MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \
   --scales 0.0 0.2 0.4 0.6 0.8 1.0 --levels 1 2 3 --num-seeds 10 \
+  --discounted-cone --cone-gamma 0.92 --save-episodes all \
   --Nsample 20000 --Ndiffuse 100 --max-steps 150 --max-replans 5 \
   --out-dir results/perturbation_sweep_parking_gpu
 
@@ -139,12 +140,13 @@ JAX_PLATFORMS=cpu MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_mag
 MPLBACKEND=Agg ./.venv/bin/python tests/sweep_perturbation_magnitude.py \
   --plot-only results/perturbation_sweep_parking_gpu/sweep_results.json
 ```
-Key CLI flags: `--env-mode {parking,navigation}` (default `parking`, backing into spaces `[3, 11]` from varied `stat_mbd.py`-style initial poses), `--pose-seed`, `--fixed-init`, `--pos-tol`, `--ang-tol`, `--scales`, `--levels`, `--variants`, `--num-seeds`, `--seed-list`, `--random-seeds` (draw fresh random seeds and pose seed from OS entropy each run), `--Nsample`, `--Ndiffuse`, `--max-steps`, `--max-replans`, `--tube-mode {calibrate,scale}`, `--tube-N-mc`, `--recalibrate`, `--out-dir`, `--plot-only`.
+Key CLI flags: `--env-mode {parking,navigation}` (default `parking`, backing into spaces `[3, 11]` from varied initial poses), `--pose-mode {stat_mbd,backing}`, `--terminal-heading-weight` (default `0.0`; e.g., `0.8` to enforce backing-in terminal heading), `--pose-seed`, `--fixed-init`, `--pos-tol`, `--ang-tol`, `--scales`, `--levels`, `--variants`, `--num-seeds`, `--seed-list`, `--random-seeds` (draw fresh random seeds and pose seed from OS entropy each run), `--discounted-cone`, `--cone-gamma`, `--cone-lambda`, `--cone-min-scale`, `--save-episodes {all,per_level,sample,none}` (default `all`), `--no-episode-plots`, `--Nsample`, `--Ndiffuse`, `--max-steps`, `--max-replans`, `--tube-mode {calibrate,scale}`, `--tube-N-mc`, `--recalibrate`, `--out-dir`, `--plot-only`.
 
 Outputs (saved in `--out-dir`):
-- `sweep_results.json` and `sweep_summary.csv` (full per-episode records, calibrated `max_r_tube_m` / `max_b_hitch_deg`, and aggregated metrics with standard errors)
+- `sweep_results.json` and `sweep_summary.csv` (full per-episode records including `saved_dir`, calibrated `max_r_tube_m` / `max_b_hitch_deg`, discounted-cone metadata, and aggregated metrics with standard errors)
 - `perturbation_sweep_main.{png,pdf,svg}` (300 DPI PNG + vector PDF/SVG 3×3 multi-panel grid: Safe Success %, Collision & Hitch Violation %, and Min Clearance [m] + NMPC Intervention %)
 - `safety_vs_success_tradeoff.{png,pdf,svg}` (300 DPI PNG + vector PDF/SVG Collision % vs. Safe Success % breakdown curves parameterized by $\alpha$)
+- `all_trajectories_overview_level<L>.png` (per-level `scales x variants` multi-seed trajectory overlay) and individual `render.py`-compatible episode folders under `episodes/level<L>/scale_<alpha>/<variant>/seed_<S>/`
 
 ### F. Standalone IPOPT NMPC Planner & Benchmark (`tests/test_nmpc.py`)
 Tests CasADi + IPOPT NMPC on the exact same scenarios and perturbation levels as Safe-MPD ([tests/test_nmpc.py](../tests/test_nmpc.py)).

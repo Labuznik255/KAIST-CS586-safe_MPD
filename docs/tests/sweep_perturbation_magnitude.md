@@ -14,14 +14,16 @@ By default (`--env-mode parking`), the sweep runs on the **parking lot backing-i
   - Uses `Env(width=32.0, height=32.0, case="parking")` with 12 occupied parking stalls (circular obstacles) and top/bottom parking lot walls (`y = +15 m`, `y = -14 m`).
   - **Backing-in maneuver**: `motion_preference=-1` and goal pose centered inside target bay `[3, 11]` at `(-5.25, -3.5, +pi/2, +pi/2)` (`get_parking_backing_goal`), which leaves ~1.25 m clearance from both side obstacles and the bottom wall.
 - **Varied Initial Poses (`sample_parking_initial_poses`)**:
-  - Samples one valid `InitialPoseConfig` per seed index following `tests/stat_mbd.py`:
-    - `dx ~ Uniform(-12.0, 12.0)` m relative to target parking bay center
-    - `dy ~ Uniform(2.0, 7.0)` m above the parking bay entrance line
-    - `theta1 ~ Uniform(-pi/10, pi/10)` (50%) or `Uniform(pi - pi/10, pi + pi/10)` (50%)
-    - `theta2 = theta1 + Uniform(-pi/10, pi/10)`
+  - Supports two modes via `--pose-mode`:
+    - `stat_mbd` (default): Unfiltered `tests/stat_mbd.py` distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1 ~ U(-pi/10, pi/10)` or `U(pi - pi/10, pi + pi/10)`, `theta2 = theta1 + U(-pi/10, pi/10)`).
+    - `backing`: Realistic backing-in setups on either side of target bay `[3, 11]` where the tractor faces away from the slot (`(tractor_x - target_x) * cos(theta1) > 0.5` and `(trailer_x - target_x) * cos(theta1) >= -0.5`), so reversing naturally guides the trailer into the bay rather than favoring nose-first entry.
   - Rejects candidates with obstacle collisions, hitch-angle violations, out-of-bounds states, or initial clearance `< 0.25 m`.
   - Each pose index `s_idx` is strictly paired across all `(level, alpha, variant)` evaluations for fair variance-reduced comparison.
   - Pass `--fixed-init` for a single fixed parking pose (`dx=8.0, dy=5.0, theta1=0, theta2=0`) or `--env-mode navigation` for the legacy custom navigation map.
+- **Opt-In Terminal Heading Alignment (`--terminal-heading-weight`)**:
+  - Defaults to `0.0` (legacy position-only `get_terminal_reward`).
+  - Setting `--terminal-heading-weight` $> 0$ (e.g., `0.6`–`0.8`) enables proximity-gated smooth heading alignment $r_{\text{pos}} \cdot (1 - w_h (1 - r_{\text{hdg}}))$ in `TractorTrailer2d.get_terminal_reward`, strongly penalizing 180° nose-first entry without creating far-from-goal local minima.
+  - Every episode also logs `final_heading_error_deg` and `in_slot_any_heading` (and summary `in_slot_any_heading_pct` / `mean_final_heading_error_deg`) to separate nose-first slot entry from heading-aligned `goal_reached`.
 
 ---
 
@@ -46,7 +48,16 @@ By default (`--env-mode parking`), the sweep runs on the **parking lot backing-i
   - **Row 2**: Collision Rate (%) (solid) and Hitch Violation Rate (%) (dashed) vs. $\alpha$.
   - **Row 3**: Mean Minimum Clearance [m] (left axis, with `0.0 m` collision threshold) & NMPC Intervention Rate (%) (right axis bars).
 - **`plot_safety_vs_success_tradeoff(summary_rows, levels, scales, variants, out_dir, scenario_label=...)`**: Generates `safety_vs_success_tradeoff.{png,pdf,svg}` plotting Collision Rate (%) vs. Safe Success Rate (%) parameterized by $\alpha$ with directional arrows, coinciding-point label merging, and the ideal `(0%, 100%)` target marker.
-- **`generate_all_plots(payload, out_dir)`**: Generates both figures directly from a computed or loaded `sweep_results.json` payload.
+- **`plot_sweep_trajectories_overview(env_ref, trajectories_by_key, level, scales, variants, out_path, scenario_label=...)`**: Saves `all_trajectories_overview_level{L}.png` showing a `(len(scales) x len(variants))` map grid overlaying all seeds' trajectories color-coded by episode outcome / failure type (matching `tests/test_robust_rmps.py`).
+- **`generate_all_plots(payload, out_dir)`**: Generates both summary figures directly from a computed or loaded `sweep_results.json` payload.
+
+---
+
+## Opt-In Discounted Uncertainty Cone
+When `--discounted-cone` is enabled (`enable_discounted_cone=True`), uncertainty tube margins decay exponentially along the lookahead horizon via:
+$$d(k) = \max\left(d_{\min},\; \gamma^k\right), \quad \gamma \in (0, 1]\; (\text{or } \gamma = e^{-\lambda})$$
+- **Safe-MPD diffusion rollout (`k = 0..H-1`)**: Step `k = 0` keeps 100% full conservative margins (`d(0) = 1.0`), while deeper steps smoothly shrink `r_tube` and `b_hitch` so maneuvers into tight parking bays remain feasible.
+- **Online NMPC backup (`j = 1..T_bak`)**: Immediate step `j = 1` keeps 100% full margin (`d(1) = 1.0`), while deeper backup steps scale by $\max(d_{\min}, \gamma^{j-1})$.
 
 ---
 
@@ -58,6 +69,8 @@ By default (`--env-mode parking`), the sweep runs on the **parking lot backing-i
 
 ## CLI Options (`main()`)
 - `--env-mode {parking,navigation}` (default `parking`)
+- `--pose-mode {stat_mbd,backing}` (default `stat_mbd`): Unfiltered `stat_mbd.py` pose distribution vs. realistic backing-in initial orientations
+- `--terminal-heading-weight` (default `0.0`): Opt-in heading alignment weight in `get_terminal_reward` (e.g., `0.8` to suppress nose-first entry)
 - `--pose-seed` (default `42`, or random when `--random-seeds` is passed): RNG seed for sampling varied parking initial poses
 - `--fixed-init`: Disable multi-pose sampling and evaluate a single fixed initial pose
 - `--pos-tol` (default `2.0`), `--ang-tol` (default `0.75`): Goal-reached tolerances passed to `run_rmps_episode`
@@ -68,7 +81,11 @@ By default (`--env-mode parking`), the sweep runs on the **parking lot backing-i
 - `--Nsample` (default `800`), `--Ndiffuse` (default `25`), `--horizon` (default `50`), `--dt` (default `0.25`)
 - `--max-steps` (default `150`), `--max-replans` (default `5`)
 - `--tube-mode {calibrate,scale}` (default `calibrate`), `--tube-N-mc` (default `1000`), `--recalibrate`
+- `--discounted-cone`: Enable opt-in exponentially discounted uncertainty cone along rollout & NMPC horizons
+- `--cone-gamma` (default `0.92`), `--cone-lambda` (optional continuous decay rate $\lambda \ge 0$, overrides `--cone-gamma` via $\gamma = e^{-\lambda}$), `--cone-min-scale` (default `0.0`, lower floor $d_{\min}$)
+- `--save-episodes {all,per_level,sample,none}` (default `all`): Saves individual `render.py`-compatible trajectories (`episodes/level<L>/scale_<alpha>/<variant>/seed_<S>/` containing `.npy` files, `env_metadata.json`, and `rmps_diagnostics.png`), matching `tests/test_robust_rmps.py`
+- `--no-episode-plots`: Skip per-episode `rmps_diagnostics.png` generation while still saving `.npy`, `env_metadata.json`, and overview PNGs
 - `--out-dir` (default `results/perturbation_sweep`)
-- `--plot-only <path/to/sweep_results.json>`: Regenerates all 6 figure files (`.png`, `.pdf`, `.svg`) from saved results without re-running simulations.
+- `--plot-only <path/to/sweep_results.json>`: Regenerates all 6 summary figure files (`.png`, `.pdf`, `.svg`) from saved results without re-running simulations.
 
-Outputs saved to `--out-dir`: `sweep_results.json` (including `initial_poses` metadata and per-episode `init_pose`), `sweep_summary.csv`, `perturbation_sweep_main.{png,pdf,svg}`, and `safety_vs_success_tradeoff.{png,pdf,svg}`.
+Outputs saved to `--out-dir`: `sweep_results.json` (including `initial_poses`, discounted-cone metadata, and per-episode `saved_dir`), `sweep_summary.csv`, `perturbation_sweep_main.{png,pdf,svg}`, `safety_vs_success_tradeoff.{png,pdf,svg}`, `all_trajectories_overview_level<L>.png`, and per-episode `render.py` folders under `episodes/`.

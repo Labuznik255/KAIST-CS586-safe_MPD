@@ -58,7 +58,8 @@ import numpy as np
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.patches import Circle, Patch, Rectangle  # noqa: E402
+from matplotlib.transforms import Affine2D  # noqa: E402
 
 # Ensure repository root is on sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -242,19 +243,27 @@ def sample_parking_initial_poses(
     H: int = 50,
     min_clearance: float = 0.25,
     max_attempts: int = 5000,
+    pose_mode: str = "stat_mbd",
 ) -> list[InitialPoseConfig]:
     """
     Sample `num_poses` valid, collision-free, jackknife-free initial poses in the
-    parking lot aisle following `tests/stat_mbd.py::sample_initial_conditions`:
+    parking lot aisle.
 
-      - `dx ~ Uniform(-12.0, 12.0)` [m] relative to target parking bay center
-      - `dy ~ Uniform(2.0, 7.0)` [m] above the parking bay entrance line
-      - `theta1 ~ Uniform(-pi/10, pi/10)` (50%) or `Uniform(pi - pi/10, pi + pi/10)` (50%)
-      - `theta2 = theta1 + Uniform(-pi/10, pi/10)`
+    Modes:
+      - `pose_mode="stat_mbd"` (default): Unfiltered `tests/stat_mbd.py::sample_initial_conditions`
+        distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1` near `0` or `pi` with 50/50 split,
+        `theta2 = theta1 + U(-pi/10, pi/10)`).
+      - `pose_mode="backing"`: Realistic backing-in setups on the right or left of target bay
+        `[3, 11]` where the tractor faces away from the bay (`(tractor_x - target_x) * cos(theta1) > 0.5`
+        and `(trailer_x - target_x) * cos(theta1) >= -0.5`) so reversing naturally directs the
+        trailer into the target slot instead of encouraging nose-first entry.
 
     Each candidate is validated against obstacle collisions, hitch-angle bounds,
     workspace bounds, and a minimum obstacle clearance floor (`min_clearance`).
     """
+    if pose_mode not in ("stat_mbd", "backing"):
+        raise ValueError(f"Unsupported pose_mode={pose_mode!r}; expected 'stat_mbd' or 'backing'.")
+
     rng = np.random.default_rng(int(pose_seed))
     env_config = Env(width=32.0, height=32.0, case="parking")
     temp_env = mbd.envs.get_env(
@@ -267,18 +276,31 @@ def sample_parking_initial_poses(
     )
     obs_c_np = np.asarray(temp_env.obs_circles, dtype=np.float64)
     obs_r_np = np.asarray(temp_env.obs_rectangles, dtype=np.float64)
+    target_x, _, _, _ = get_parking_backing_goal(env_config)
 
     poses: list[InitialPoseConfig] = []
     attempts = 0
     while len(poses) < num_poses and attempts < max_attempts:
         attempts += 1
-        dx = float(rng.uniform(-12.0, 12.0))
-        dy = float(rng.uniform(2.0, 7.0))
-        if float(rng.random()) < 0.5:
-            theta1 = float(rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+        if pose_mode == "backing":
+            dy = float(rng.uniform(2.5, 6.5))
+            if float(rng.random()) < 0.5:
+                # Right side of target bay, facing right -> reverse left into bay
+                dx = float(rng.uniform(7.5, 13.5))
+                theta1 = float(rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+            else:
+                # Left side of target bay, facing left -> reverse right into bay
+                dx = float(rng.uniform(-11.5, -7.5))
+                theta1 = float(rng.uniform(np.pi - np.pi / 10.0, np.pi + np.pi / 10.0))
+            theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
         else:
-            theta1 = float(rng.uniform(np.pi - np.pi / 10.0, np.pi + np.pi / 10.0))
-        theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+            dx = float(rng.uniform(-12.0, 12.0))
+            dy = float(rng.uniform(2.0, 7.0))
+            if float(rng.random()) < 0.5:
+                theta1 = float(rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+            else:
+                theta1 = float(rng.uniform(np.pi - np.pi / 10.0, np.pi + np.pi / 10.0))
+            theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
 
         temp_env.set_init_pos(dx=dx, dy=dy, theta1=theta1, theta2=theta2)
         x0_jnp = temp_env.x0
@@ -288,6 +310,13 @@ def sample_parking_initial_poses(
         # Ensure vehicle starts inside the parking lot aisle and clear of obstacles & jackknifing
         if not (-15.5 <= float(x0_np[0]) <= 15.5 and -13.0 <= float(x0_np[1]) <= 14.0):
             continue
+        if pose_mode == "backing":
+            tr_np = np.asarray(temp_env.get_trailer_position(x0_4d), dtype=np.float64)
+            c1 = float(np.cos(theta1))
+            if (float(x0_np[0]) - target_x) * c1 <= 0.5:
+                continue
+            if (float(tr_np[0]) - target_x) * c1 < -0.5:
+                continue
         if bool(temp_env.check_obstacle_collision(x0_4d, temp_env.obs_circles, temp_env.obs_rectangles)):
             continue
         if bool(temp_env.check_hitch_violation(x0_4d)):
@@ -309,7 +338,7 @@ def sample_parking_initial_poses(
 
     if len(poses) < num_poses:
         raise RuntimeError(
-            f"Only sampled {len(poses)}/{num_poses} valid parking initial poses in {max_attempts} attempts."
+            f"Only sampled {len(poses)}/{num_poses} valid parking initial poses (pose_mode={pose_mode}) in {max_attempts} attempts."
         )
     return poses
 
@@ -325,6 +354,10 @@ def build_scaled_benchmark_env(
     b_hitch: float | np.ndarray = 0.0,
     env_mode: str = "parking",
     init_pose: InitialPoseConfig | None = None,
+    enable_discounted_cone: bool = False,
+    cone_discount_gamma: float = 0.92,
+    cone_min_scale: float = 0.0,
+    terminal_heading_weight: float = 0.0,
 ) -> Any:
     """
     Build an `AccTractorTrailer2d` benchmark environment with scaled perturbations.
@@ -350,6 +383,7 @@ def build_scaled_benchmark_env(
             hitch_angle_weight=0.01,
             terminal_reward_threshold=20.0,
             terminal_reward_weight=5.0,
+            terminal_heading_weight=terminal_heading_weight,
             steering_weight=0.01,
             preference_penalty_weight=0.5,
             perturbation_level=p["effective_level"],
@@ -362,6 +396,9 @@ def build_scaled_benchmark_env(
             enable_robust_shielding=enable_robust_shielding,
             tube_obstacle_margin=r_tube,
             tube_hitch_margin=b_hitch,
+            enable_discounted_cone=enable_discounted_cone,
+            cone_discount_gamma=cone_discount_gamma,
+            cone_min_scale=cone_min_scale,
         )
         if init_pose is not None:
             env.set_init_pos(
@@ -387,6 +424,7 @@ def build_scaled_benchmark_env(
         env_config=env_config,
         dt=dt,
         H=H,
+        terminal_heading_weight=terminal_heading_weight,
         perturbation_level=p["effective_level"],
         perturbation_seed=perturbation_seed,
         control_noise_std=p["control_noise_std"],
@@ -397,6 +435,9 @@ def build_scaled_benchmark_env(
         enable_robust_shielding=enable_robust_shielding,
         tube_obstacle_margin=r_tube,
         tube_hitch_margin=b_hitch,
+        enable_discounted_cone=enable_discounted_cone,
+        cone_discount_gamma=cone_discount_gamma,
+        cone_min_scale=cone_min_scale,
     )
 
     parking_space_width = 2.5
@@ -1026,13 +1067,111 @@ def plot_safety_vs_success_tradeoff(
     return saved
 
 
+def plot_sweep_trajectories_overview(
+    env_ref: Any,
+    trajectories_by_key: dict[tuple[int, float, str], list[dict[str, Any]]],
+    level: int,
+    scales: list[float],
+    variants: list[str],
+    out_path: Path,
+    scenario_label: str = "Parking Lot Backing-In",
+) -> Path:
+    """
+    Plot a `(len(scales) x len(variants))` trajectory overview for one perturbation level,
+    overlaying all seeds' trajectories on the obstacle map color-coded by episode outcome
+    (matching `tests/test_robust_rmps.py::plot_all_trajectories_overview`).
+    """
+    _configure_pub_style()
+    n_rows = max(1, len(scales))
+    n_cols = max(1, len(variants))
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 4.6 * n_rows), squeeze=False)
+
+    outcome_style = {
+        "safe_goal": ("#2ca02c", "o", "Safe Goal"),
+        "collision": ("#d62728", "X", "Collision"),
+        "jackknife": ("#9467bd", "^", "Jackknife"),
+        "collision+jackknife": ("#8c1d18", "X", "Col + Jackknife"),
+        "max_replans": ("#ff7f0e", "s", "Safe Max-Replans"),
+        "stopped_no_replan": ("#17becf", "D", "Safe Stopped (No Replan)"),
+        "timeout": ("#1f77b4", "s", "Safe Timeout"),
+    }
+
+    obs_c = np.asarray(env_ref.obs_circles, dtype=np.float64) if hasattr(env_ref, "obs_circles") else np.zeros((0, 3))
+    obs_r = np.asarray(env_ref.obs_rectangles, dtype=np.float64) if hasattr(env_ref, "obs_rectangles") else np.zeros((0, 5))
+    xr, yr = env_ref.env.get_plot_limits() if hasattr(env_ref, "env") else ((-16.0, 16.0), (-16.0, 16.0))
+    xg = np.asarray(env_ref.xg, dtype=np.float64)
+
+    for r_idx, sc in enumerate(scales):
+        for c_idx, var in enumerate(variants):
+            ax = axes[r_idx, c_idx]
+            for c in obs_c:
+                if c[2] > 1e-6:
+                    ax.add_patch(Circle((c[0], c[1]), c[2], color="dimgray", alpha=0.55))
+            for r in obs_r:
+                rx, ry, rw, rh, rang = r
+                if rw > 1e-6 and rh > 1e-6:
+                    rect = Rectangle((-rw / 2, -rh / 2), rw, rh, facecolor="gray", edgecolor="black", alpha=0.6)
+                    rect.set_transform(Affine2D().rotate(rang).translate(rx, ry) + ax.transData)
+                    ax.add_patch(rect)
+
+            eps = trajectories_by_key.get((int(level), round(float(sc), 6), str(var)), [])
+            n_tot = max(1, len(eps))
+            n_succ = sum(1 for e in eps if e["outcome"] == "safe_goal")
+            n_col = sum(1 for e in eps if e["collision"])
+            n_hitch = sum(1 for e in eps if e["hitch_violation"])
+
+            for e in eps:
+                xs = e["states"]
+                out_k = e["outcome"]
+                color, marker, _ = outcome_style.get(out_k, ("gray", "o", out_k))
+                ax.plot(xs[:, 0], xs[:, 1], "-", color=color, linewidth=1.7, alpha=0.80)
+                ax.scatter([xs[0, 0]], [xs[0, 1]], color="royalblue", s=45, edgecolor="black", linewidth=0.5, zorder=5)
+                ax.scatter([xs[-1, 0]], [xs[-1, 1]], color=color, marker=marker, s=46, edgecolor="black", linewidth=0.5, zorder=6)
+
+            ax.scatter([xg[0]], [xg[1]], color="gold", marker="*", s=140, edgecolor="black", zorder=7)
+            ax.set_xlim(xr)
+            ax.set_ylim(yr)
+            ax.set_aspect("equal", adjustable="box")
+            ax.grid(True, alpha=0.25)
+            ax.set_title(
+                rf"L{level} ($\alpha={sc:g}$) | {var} (Succ {100.0 * n_succ / n_tot:.0f}%, Col {100.0 * n_col / n_tot:.0f}%, Hitch {100.0 * n_hitch / n_tot:.0f}%)",
+                fontsize=9.2,
+                fontweight="bold",
+            )
+            if r_idx == n_rows - 1:
+                ax.set_xlabel("x [m]")
+            if c_idx == 0:
+                ax.set_ylabel("y [m]")
+
+    legend_handles = [
+        Line2D([0], [0], color=col, marker=mk, markersize=6, linewidth=2.0, label=lbl)
+        for col, mk, lbl in outcome_style.values()
+    ] + [
+        Line2D([0], [0], color="w", marker="o", markerfacecolor="royalblue", markeredgecolor="black", markersize=7, label="Start"),
+        Line2D([0], [0], color="w", marker="*", markerfacecolor="gold", markeredgecolor="black", markersize=10, label="Goal"),
+    ]
+    fig.legend(handles=legend_handles, loc="lower center", ncol=5, fontsize=8.5, frameon=True, bbox_to_anchor=(0.5, -0.01))
+    fig.suptitle(
+        f"Level {level} All-Seeds Trajectory Overview — AccTractorTrailer2d ({scenario_label})",
+        fontsize=12.5,
+        fontweight="bold",
+    )
+    fig.tight_layout(rect=(0.0, 0.05, 1.0, 0.97))
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
 def _format_scenario_label(meta: dict[str, Any]) -> str:
     env_mode = str(meta.get("env_mode", "navigation"))
     if env_mode == "parking":
-        if bool(meta.get("fixed_init", False)):
-            return "Parking Lot Backing-In, Fixed Initial Pose"
-        return "Parking Lot Backing-In, Varied Initial Poses"
-    return "Navigation Scenario"
+        base = "Parking Lot Backing-In, Fixed Initial Pose" if bool(meta.get("fixed_init", False)) else "Parking Lot Backing-In, Varied Initial Poses"
+    else:
+        base = "Navigation Scenario"
+    if bool(meta.get("enable_discounted_cone", False)):
+        gamma = float(meta.get("cone_discount_gamma", 0.92))
+        base += rf", Discounted Cone $\gamma={gamma:g}$"
+    return base
 
 
 def generate_all_plots(payload: dict[str, Any], out_dir: Path) -> list[Path]:
@@ -1098,6 +1237,19 @@ def main() -> None:
         help="Benchmark scenario: 'parking' (backing into parking space, default) or 'navigation' (legacy)",
     )
     parser.add_argument(
+        "--pose-mode",
+        type=str,
+        choices=["stat_mbd", "backing"],
+        default="stat_mbd",
+        help="Parking initial pose sampling mode: 'stat_mbd' (legacy unfiltered) or 'backing' (realistic backing-in orientations)",
+    )
+    parser.add_argument(
+        "--terminal-heading-weight",
+        type=float,
+        default=0.0,
+        help="Opt-in heading-alignment weight in terminal reward (0.0 = legacy position-only; e.g., 0.6-0.8 strongly penalizes nose-first entry)",
+    )
+    parser.add_argument(
         "--pose-seed",
         type=int,
         default=None,
@@ -1148,6 +1300,41 @@ def main() -> None:
     )
     parser.add_argument("--tube-N-mc", type=int, default=1000, help="Monte Carlo rollouts for offline tube calibration")
     parser.add_argument("--recalibrate", action="store_true", help="Force recalibration of cached tubes")
+    parser.add_argument(
+        "--discounted-cone",
+        action="store_true",
+        help="Enable opt-in exponentially discounted uncertainty cone along rollout & NMPC lookahead horizons",
+    )
+    parser.add_argument(
+        "--cone-gamma",
+        type=float,
+        default=0.92,
+        help="Per-step exponential decay factor gamma in (0, 1] for --discounted-cone (default: 0.92)",
+    )
+    parser.add_argument(
+        "--cone-lambda",
+        type=float,
+        default=None,
+        help="Optional continuous decay rate lambda >= 0 for --discounted-cone (overrides --cone-gamma via gamma=exp(-lambda))",
+    )
+    parser.add_argument(
+        "--cone-min-scale",
+        type=float,
+        default=0.0,
+        help="Lower floor d_min in [0, 1] on the uncertainty cone discount factor d(k)=max(d_min, gamma^k) (default: 0.0)",
+    )
+    parser.add_argument(
+        "--save-episodes",
+        type=str,
+        choices=["all", "per_level", "sample", "none"],
+        default="all",
+        help="Which episode trajectories to save individually for render.py (default: all, matching test_robust_rmps.py)",
+    )
+    parser.add_argument(
+        "--no-episode-plots",
+        action="store_true",
+        help="Skip per-episode rmps_diagnostics.png generation (still saves .npy + env_metadata.json & overview PNGs)",
+    )
     parser.add_argument(
         "--out-dir",
         type=str,
@@ -1206,6 +1393,21 @@ def main() -> None:
     env_case = "parking" if args.env_mode == "parking" else "navigation"
     motion_pref = -1 if args.env_mode == "parking" else 0
 
+    enable_discounted_cone = bool(args.discounted_cone)
+    if args.cone_lambda is not None:
+        if float(args.cone_lambda) < 0.0:
+            raise ValueError(f"--cone-lambda must be >= 0.0; got {args.cone_lambda}")
+        cone_gamma = float(np.exp(-float(args.cone_lambda)))
+    else:
+        cone_gamma = float(args.cone_gamma)
+    if not (0.0 < cone_gamma <= 1.0):
+        raise ValueError(f"--cone-gamma must be in (0, 1]; got {cone_gamma}")
+    cone_min_scale = float(args.cone_min_scale)
+    if not (0.0 <= cone_min_scale <= 1.0):
+        raise ValueError(f"--cone-min-scale must be in [0, 1]; got {cone_min_scale}")
+
+    terminal_heading_weight = max(0.0, float(args.terminal_heading_weight))
+
     # Sample varied collision- and jackknife-free parking initial poses (paired per seed)
     initial_poses: list[InitialPoseConfig | None]
     if args.env_mode == "parking" and not args.fixed_init:
@@ -1215,6 +1417,7 @@ def main() -> None:
                 pose_seed=pose_seed,
                 dt=args.dt,
                 H=args.horizon,
+                pose_mode=args.pose_mode,
             )
         )
     else:
@@ -1226,18 +1429,24 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     tube_dir = REPO_ROOT / "results" / "tubes"
 
+    cone_str = (
+        f"discounted_cone=True(gamma={cone_gamma:.4f}, min_scale={cone_min_scale:g})"
+        if enable_discounted_cone
+        else "discounted_cone=False"
+    )
     print("=" * 158)
     print(
-        f"Perturbation-Magnitude Sweep | env={args.env_mode} (fixed_init={args.fixed_init}) | "
+        f"Perturbation-Magnitude Sweep | env={args.env_mode} (fixed_init={args.fixed_init}, pose_mode={args.pose_mode}) | "
         f"levels={levels} | scales={scales} | variants={variants} | "
         f"seeds={plan_seeds} (random={args.random_seeds}, pose_seed={pose_seed}) | "
-        f"Nsample={args.Nsample}, Ndiffuse={args.Ndiffuse}, "
-        f"pos_tol={args.pos_tol}, ang_tol={args.ang_tol}, tube_mode={args.tube_mode}"
+        f"Nsample={args.Nsample}, Ndiffuse={args.Ndiffuse}, term_hdg_w={terminal_heading_weight:g}, "
+        f"pos_tol={args.pos_tol}, ang_tol={args.ang_tol}, tube_mode={args.tube_mode}, "
+        f"{cone_str}, save_episodes={args.save_episodes}"
     )
     print("=" * 158)
 
     if args.env_mode == "parking" and not args.fixed_init:
-        print(f"Sampled Parking Initial Poses (pose_seed={pose_seed}, stat_mbd.py distribution):")
+        print(f"Sampled Parking Initial Poses (pose_seed={pose_seed}, pose_mode={args.pose_mode}):")
         print(
             f"  {'Pose':<5} | {'Seed':>5} | {'dx [m]':>8} | {'dy [m]':>7} | "
             f"{'th1 [deg]':>10} | {'th2 [deg]':>10} | {'x0 (px, py)':>18}"
@@ -1299,6 +1508,7 @@ def main() -> None:
                 enable_robust_shielding=False,
                 env_mode=args.env_mode,
                 init_pose=pose,
+                terminal_heading_weight=terminal_heading_weight,
             )
             cfg_b = MBDConfig(
                 env_name="acc_tt2d",
@@ -1310,6 +1520,7 @@ def main() -> None:
                 Ndiffuse=args.Ndiffuse,
                 dt=args.dt,
                 enable_robust_shielding=False,
+                terminal_heading_weight=terminal_heading_weight,
             )
             baseline_plans[s_idx] = SafeMPDPlanner(cfg_b, env_b).plan(np.asarray(env_b.x0), np.asarray(env_b.xg))
 
@@ -1319,14 +1530,25 @@ def main() -> None:
     # 3. Sweep across (level, scale, variant, seed)
     header = (
         f"{'Lv':<3} | {'Alpha':>5} | {'Variant':<14} | {'r_max':>6} | {'b_deg':>6} | "
-        f"{'Safe%':>6} | {'Goal%':>6} | {'Col%':>6} | {'Hitch%':>6} | "
-        f"{'MeanClr':>8} | {'CVaRClr':>8} | {'PosErr':>7} | {'Intv%':>6} | {'Rpln':>5} | {'Step[ms]':>8}"
+        f"{'Safe%':>6} | {'Goal%':>6} | {'Slot%':>6} | {'Col%':>6} | {'Hitch%':>6} | "
+        f"{'MeanClr':>8} | {'CVaRClr':>8} | {'PosErr':>7} | {'HdgDeg':>6} | {'Intv%':>6} | {'Rpln':>5} | {'Step[ms]':>8}"
     )
     print(header)
-    print("-" * 158, flush=True)
+    print("-" * 174, flush=True)
 
     summary_rows: list[dict[str, Any]] = []
     episode_records: list[dict[str, Any]] = []
+    trajectories_by_key: dict[tuple[int, float, str], list[dict[str, Any]]] = {}
+    env_ref_for_plot = build_scaled_benchmark_env(
+        level=levels[0],
+        scale=0.0,
+        perturbation_seed=plan_seeds[0],
+        dt=args.dt,
+        H=args.horizon,
+        enable_robust_shielding=False,
+        env_mode=args.env_mode,
+        init_pose=initial_poses[0],
+    )
 
     for lv in levels:
         for sc in scales:
@@ -1368,6 +1590,10 @@ def main() -> None:
                             b_hitch=b_hitch_arr,
                             env_mode=args.env_mode,
                             init_pose=pose,
+                            enable_discounted_cone=enable_discounted_cone,
+                            cone_discount_gamma=cone_gamma,
+                            cone_min_scale=cone_min_scale,
+                            terminal_heading_weight=terminal_heading_weight,
                         )
                         cfg_t = MBDConfig(
                             env_name="acc_tt2d",
@@ -1381,6 +1607,10 @@ def main() -> None:
                             enable_robust_shielding=True,
                             tube_obstacle_margin=r_tuple,
                             tube_hitch_margin=b_tuple,
+                            enable_discounted_cone=enable_discounted_cone,
+                            cone_discount_gamma=cone_gamma,
+                            cone_min_scale=cone_min_scale,
+                            terminal_heading_weight=terminal_heading_weight,
                         )
                         plan_t = SafeMPDPlanner(cfg_t, env_t).plan(
                             np.asarray(env_t.x0), np.asarray(env_t.xg)
@@ -1419,6 +1649,10 @@ def main() -> None:
                         b_hitch=b_arg,
                         env_mode=args.env_mode,
                         init_pose=pose,
+                        enable_discounted_cone=(enable_discounted_cone and use_tube),
+                        cone_discount_gamma=cone_gamma,
+                        cone_min_scale=cone_min_scale,
+                        terminal_heading_weight=terminal_heading_weight,
                     )
                     cfg = MBDConfig(
                         env_name="acc_tt2d",
@@ -1442,10 +1676,23 @@ def main() -> None:
                         enable_robust_shielding=use_tube,
                         tube_obstacle_margin=r_tuple if use_tube else 0.0,
                         tube_hitch_margin=b_tuple if use_tube else 0.0,
+                        enable_discounted_cone=(enable_discounted_cone and use_tube),
+                        cone_discount_gamma=cone_gamma,
+                        cone_min_scale=cone_min_scale,
+                        terminal_heading_weight=terminal_heading_weight,
                     )
                     planner = SafeMPDPlanner(cfg, env)
                     nmpc_backup = RobustNMPCBackup(env, T_bak=12, v_eps=0.05)
                     init_p = tube_plans[s_idx] if use_tube else baseline_plans[s_idx]
+
+                    ep_save_dir: Path | None = None
+                    sc_tag = _scale_tag(sc)
+                    if args.save_episodes == "all":
+                        ep_save_dir = out_dir / "episodes" / f"level{lv}" / f"scale_{sc_tag}" / variant / f"seed_{ep_seed}"
+                    elif args.save_episodes == "per_level" and s_idx == 0:
+                        ep_save_dir = out_dir / "episodes" / f"level{lv}" / f"scale_{sc_tag}" / variant / f"seed_{ep_seed}"
+                    elif args.save_episodes == "sample" and s_idx == 0 and lv == max(levels) and sc == max(scales):
+                        ep_save_dir = out_dir / f"sample_{variant}_level{lv}_scale{sc_tag}"
 
                     res = run_rmps_episode(
                         env=env,
@@ -1461,8 +1708,8 @@ def main() -> None:
                         ang_tol=args.ang_tol,
                         episode_seed=ep_seed,
                         initial_plan=init_p,
-                        save_dir=None,
-                        save_plot=False,
+                        save_dir=ep_save_dir,
+                        save_plot=(ep_save_dir is not None and not args.no_episode_plots),
                     )
                     outcome = classify_episode_outcome(res)
                     safe_ok = bool(outcome == "safe_goal")
@@ -1474,7 +1721,21 @@ def main() -> None:
                     res["outcome"] = outcome
                     res["safe_success"] = safe_ok
                     ep_results.append(res)
+                    trajectories_by_key.setdefault((lv, round(float(sc), 6), variant), []).append(
+                        {
+                            "seed": ep_seed,
+                            "states": res["states"].copy(),
+                            "outcome": outcome,
+                            "collision": bool(res["collision"]),
+                            "hitch_violation": bool(res["hitch_violation"]),
+                        }
+                    )
 
+                    saved_dir_str = (
+                        str(ep_save_dir.relative_to(REPO_ROOT))
+                        if (ep_save_dir is not None and ep_save_dir.is_relative_to(REPO_ROOT))
+                        else (str(ep_save_dir) if ep_save_dir is not None else None)
+                    )
                     episode_records.append(
                         {
                             "level": lv,
@@ -1488,36 +1749,43 @@ def main() -> None:
                             "outcome": outcome,
                             "safe_success": safe_ok,
                             "goal_reached": bool(res["goal_reached"]),
+                            "in_slot_any_heading": bool(res.get("in_slot_any_heading", False)),
                             "collision": bool(res["collision"]),
                             "hitch_violation": bool(res["hitch_violation"]),
                             "termination_reason": str(res.get("termination_reason", "timeout")),
                             "min_clearance_m": float(res["min_clearance"]),
                             "final_pos_error_m": float(res["final_pos_error"]),
+                            "final_heading_error_deg": round(float(res.get("final_heading_error_deg", 0.0)), 2),
                             "intervention_rate_pct": float(100.0 * res["intervention_rate"]),
                             "num_replans": int(res["num_replans"]),
                             "avg_step_runtime_ms": round(step_ms, 3),
                             "max_r_tube_m": round(max_r_m if use_tube else 0.0, 5),
                             "max_b_hitch_deg": round(max_b_deg if use_tube else 0.0, 3),
+                            "saved_dir": saved_dir_str,
                         }
                     )
 
                 safe_flags = [bool(r["safe_success"]) for r in ep_results]
                 goal_flags = [bool(r["goal_reached"]) for r in ep_results]
+                in_slot_flags = [bool(r.get("in_slot_any_heading", False)) for r in ep_results]
                 col_flags = [bool(r["collision"]) for r in ep_results]
                 hitch_flags = [bool(r["hitch_violation"]) for r in ep_results]
                 clr_vals = [float(r["min_clearance"]) for r in ep_results]
                 err_vals = [float(r["final_pos_error"]) for r in ep_results]
+                hdg_vals = [float(r.get("final_heading_error_deg", 0.0)) for r in ep_results]
                 intv_vals = [float(100.0 * r["intervention_rate"]) for r in ep_results]
                 rpln_vals = [float(r["num_replans"]) for r in ep_results]
                 all_step_ms = [float(t) * 1000.0 for r in ep_results for t in r["computation_times"]]
 
                 safe_pct = 100.0 * float(np.mean(safe_flags))
                 goal_pct = 100.0 * float(np.mean(goal_flags))
+                in_slot_pct = 100.0 * float(np.mean(in_slot_flags))
                 col_pct = 100.0 * float(np.mean(col_flags))
                 hitch_pct = 100.0 * float(np.mean(hitch_flags))
                 mean_clr, std_clr, se_clr = _mean_std_se(clr_vals)
                 cvar_clr = cvar_lower(clr_vals, alpha=0.01)
                 mean_err, std_err, _ = _mean_std_se(err_vals)
+                mean_hdg_deg, std_hdg_deg, _ = _mean_std_se(hdg_vals)
                 mean_intv, std_intv, se_intv = _mean_std_se(intv_vals)
                 avg_rpln = float(np.mean(rpln_vals))
                 avg_ms = float(np.mean(all_step_ms)) if all_step_ms else 0.0
@@ -1534,6 +1802,7 @@ def main() -> None:
                     "safe_success_se_pct": round(_bernoulli_se_pct(safe_flags), 2),
                     "goal_reached_pct": round(goal_pct, 2),
                     "goal_reached_se_pct": round(_bernoulli_se_pct(goal_flags), 2),
+                    "in_slot_any_heading_pct": round(in_slot_pct, 2),
                     "collision_rate_pct": round(col_pct, 2),
                     "collision_se_pct": round(_bernoulli_se_pct(col_flags), 2),
                     "hitch_violation_rate_pct": round(hitch_pct, 2),
@@ -1544,6 +1813,8 @@ def main() -> None:
                     "cvar_min_clearance_m": round(cvar_clr, 4),
                     "mean_final_pos_error_m": round(mean_err, 4),
                     "std_final_pos_error_m": round(std_err, 4),
+                    "mean_final_heading_error_deg": round(mean_hdg_deg, 2),
+                    "std_final_heading_error_deg": round(std_hdg_deg, 2),
                     "intervention_rate_pct": round(mean_intv, 2),
                     "intervention_std_pct": round(std_intv, 2),
                     "intervention_se_pct": round(se_intv, 2),
@@ -1561,18 +1832,20 @@ def main() -> None:
 
                 print(
                     f"L{lv:<2} | {sc:>5.2f} | {variant:<14} | {row['max_r_tube_m']:>6.3f} | {row['max_b_hitch_deg']:>6.2f} | "
-                    f"{safe_pct:>6.1f} | {goal_pct:>6.1f} | {col_pct:>6.1f} | {hitch_pct:>6.1f} | "
-                    f"{mean_clr:>8.3f} | {cvar_clr:>8.3f} | {mean_err:>7.2f} | {mean_intv:>6.1f} | {avg_rpln:>5.2f} | {avg_ms:>8.1f}",
+                    f"{safe_pct:>6.1f} | {goal_pct:>6.1f} | {in_slot_pct:>6.1f} | {col_pct:>6.1f} | {hitch_pct:>6.1f} | "
+                    f"{mean_clr:>8.3f} | {cvar_clr:>8.3f} | {mean_err:>7.2f} | {mean_hdg_deg:>6.1f} | {mean_intv:>6.1f} | {avg_rpln:>5.2f} | {avg_ms:>8.1f}",
                     flush=True,
                 )
 
-    print("=" * 158)
+    print("=" * 174)
 
     # 4. Save structured JSON and CSV results
     payload: dict[str, Any] = {
         "metadata": {
             "env_mode": args.env_mode,
+            "pose_mode": args.pose_mode,
             "motion_preference": motion_pref,
+            "terminal_heading_weight": terminal_heading_weight,
             "fixed_init": bool(args.fixed_init),
             "random_seeds": bool(args.random_seeds),
             "pose_seed": int(pose_seed),
@@ -1592,6 +1865,10 @@ def main() -> None:
             "max_replans": args.max_replans,
             "tube_mode": args.tube_mode,
             "tube_N_mc": args.tube_N_mc,
+            "enable_discounted_cone": enable_discounted_cone,
+            "cone_discount_gamma": cone_gamma,
+            "cone_min_scale": cone_min_scale,
+            "save_episodes": args.save_episodes,
             "base_control_noise_std": BASE_CONTROL_NOISE_STD,
             "base_param_uncertainty_std": BASE_PARAM_UNCERTAINTY_STD,
             "base_state_disturbance_scale": BASE_STATE_DISTURBANCE_SCALE,
@@ -1614,13 +1891,35 @@ def main() -> None:
             writer.writeheader()
             writer.writerows(summary_rows)
 
-    # 5. Generate publication-quality figures (.png @ 300 DPI, .pdf, .svg)
+    # 5. Generate publication-quality figures (.png @ 300 DPI, .pdf, .svg) & per-level trajectory overviews
     saved_figs = generate_all_plots(payload, out_dir)
+    scenario_label = _format_scenario_label(payload["metadata"])
+    overview_figs: list[Path] = []
+    for lv in levels:
+        ov_path = plot_sweep_trajectories_overview(
+            env_ref=env_ref_for_plot,
+            trajectories_by_key=trajectories_by_key,
+            level=lv,
+            scales=scales,
+            variants=variants,
+            out_path=out_dir / f"all_trajectories_overview_level{lv}.png",
+            scenario_label=scenario_label,
+        )
+        overview_figs.append(ov_path)
+
     print(f"Saved perturbation sweep results to {out_dir}")
     print(f"  JSON results : {json_out}")
     print(f"  CSV summary  : {csv_out}")
     for p in saved_figs:
         print(f"  Figure       : {p}")
+    for p in overview_figs:
+        print(f"  Overview     : {p}")
+    if args.save_episodes in ("all", "per_level"):
+        print(f"  Episodes     : {out_dir / 'episodes'}/level<L>/scale_<alpha>/<variant>/seed_<S>/")
+        print(
+            f"  Render tip   : ./.venv/bin/python render.py "
+            f"{out_dir / 'episodes'}/level<L>/scale_<alpha>/<variant>/seed_<S> --mode both --no-static"
+        )
 
 
 if __name__ == "__main__":

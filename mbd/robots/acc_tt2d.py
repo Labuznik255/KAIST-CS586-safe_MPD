@@ -96,6 +96,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
             jnp.zeros(2, dtype=self.x0.dtype),
             jnp.array(False),
             rng,
+            jnp.array(0, dtype=jnp.int32),
         )
 
     @partial(jax.jit, static_argnums=(0,))
@@ -246,14 +247,15 @@ class AccTractorTrailer2d(TractorTrailer2d):
         else:
             # Use original conditional logic for non-projection/non-guidance methods
             q_proposed = euler(self.tractor_trailer_dynamics, q, u_scaled, self.dt)
+            cone_discount = self._compute_cone_discount(state.step_idx)
             
             def use_shielded_rollout_fn(args):
-                q_prop, = args
-                return self._step_with_shielded_rollout((q, q_prop))
+                q_prop, disc = args
+                return self._step_with_shielded_rollout((q, q_prop, disc))
             
             def use_naive_penalty_fn(args):
-                q_prop, = args
-                return self._step_without_shielded_rollout(q_prop)
+                q_prop, disc = args
+                return self._step_without_shielded_rollout((q_prop, disc))
             
             # Select method based on shielded rollout flags
             use_shielded_rollout = self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch
@@ -262,7 +264,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
                 use_shielded_rollout,
                 use_shielded_rollout_fn,
                 use_naive_penalty_fn,
-                (q_proposed,)
+                (q_proposed, cone_discount)
             )
             q_reward = q_final  # For other methods, q_reward = q_final
 
@@ -289,7 +291,8 @@ class AccTractorTrailer2d(TractorTrailer2d):
         # NOTE: since apply fallback for all time steps drop the sample efficiency too much, we allow shielded 
         rng_next, _ = jax.random.split(state.rng)
         return state.replace(pipeline_state=q_final, obs=q_final, reward=jnp.asarray(reward, dtype=q_final.dtype), done=jnp.array(0.0, dtype=q_final.dtype),
-                              applied_action=applied_action, in_backup_mode=backup_active_prev, rng=rng_next)
+                              applied_action=applied_action, in_backup_mode=backup_active_prev, rng=rng_next,
+                              step_idx=state.step_idx + jnp.int32(1))
 
     def _build_schedule_for_times(self, raw_arr: np.ndarray, step0_val: float, times_sec: np.ndarray) -> jnp.ndarray:
         if not self.enable_robust_shielding or raw_arr.size == 0:
@@ -336,6 +339,9 @@ class AccTractorTrailer2d(TractorTrailer2d):
         enable_robust_shielding: bool = False,
         enable_ilqr_backup: bool = False,
         ilqr_iters: int = 4,
+        enable_discounted_cone: bool = False,
+        cone_discount_gamma: float = 0.92,
+        cone_min_scale: float = 0.0,
     ):
         super()._init_robust_margins(
             r_tube=r_tube,
@@ -343,20 +349,32 @@ class AccTractorTrailer2d(TractorTrailer2d):
             enable_robust_shielding=enable_robust_shielding,
             enable_ilqr_backup=enable_ilqr_backup,
             ilqr_iters=ilqr_iters,
+            enable_discounted_cone=enable_discounted_cone,
+            cone_discount_gamma=cone_discount_gamma,
+            cone_min_scale=cone_min_scale,
         )
         self._rebuild_acc_robust_schedules()
 
     @partial(jax.jit, static_argnums=(0,))
     def _step_with_shielded_rollout(self, data):
         """Step function with shielded rollout enabled"""
-        q, q_proposed = data
-        return self.shielded_rollout(q, q_proposed)
+        if len(data) == 3:
+            q, q_proposed, cone_discount = data
+        else:
+            q, q_proposed = data
+            cone_discount = jnp.float32(1.0)
+        return self.shielded_rollout(q, q_proposed, cone_discount)
     
     @partial(jax.jit, static_argnums=(0,))
-    def _step_without_shielded_rollout(self, q_proposed):
+    def _step_without_shielded_rollout(self, data):
         """Step function with simple forward dynamics (no shielded rollout)"""
-        obs_m = self._r_margin_step0 if self.enable_robust_shielding else 0.0
-        hitch_m = self._b_margin_step0 if self.enable_robust_shielding else 0.0
+        if isinstance(data, tuple) and len(data) == 2:
+            q_proposed, cone_discount = data
+        else:
+            q_proposed = data
+            cone_discount = jnp.float32(1.0)
+        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         # Check collision and hitch violations on q_proposed (for penalty computation)
         obstacle_collision = self.check_obstacle_collision(
             q_proposed[:4], self.obs_circles, self.obs_rectangles, False, obs_m
@@ -366,8 +384,15 @@ class AccTractorTrailer2d(TractorTrailer2d):
         return q_proposed, obstacle_collision, hitch_violation
 
     @partial(jax.jit, static_argnums=(0,))
-    def _verify_ilqr_stage2(self, q_cand):
+    def _verify_ilqr_stage2(self, data):
         """Stage-2 branchless iLQR backup optimization + exact binary tightened verification."""
+        if isinstance(data, tuple) and len(data) == 2:
+            q_cand, cone_discount = data
+        else:
+            q_cand = data
+            cone_discount = jnp.float32(1.0)
+        r_ilqr = cone_discount * self._r_margin_ilqr
+        b_ilqr = cone_discount * self._b_margin_ilqr
         params = ILQRBackupParams(
             dt=self._ilqr_dt,
             l1=self.l1,
@@ -389,8 +414,8 @@ class AccTractorTrailer2d(TractorTrailer2d):
             q_cand,
             self.obs_circles,
             self.obs_rectangles,
-            self._r_margin_ilqr,
-            self._b_margin_ilqr,
+            r_ilqr,
+            b_ilqr,
             params,
             n_iters=self.ilqr_iters,
             horizon=self._ilqr_horizon,
@@ -399,9 +424,9 @@ class AccTractorTrailer2d(TractorTrailer2d):
             lambda xk, rk: self.check_obstacle_collision(
                 xk[:4], self.obs_circles, self.obs_rectangles, False, rk
             )
-        )(xs_ilqr, self._r_margin_ilqr)
+        )(xs_ilqr, r_ilqr)
         hitches = jax.vmap(lambda xk, bk: self.check_hitch_violation(xk[:4], bk))(
-            xs_ilqr, self._b_margin_ilqr
+            xs_ilqr, b_ilqr
         )
         not_stopped = jnp.abs(xs_ilqr[-1, 4]) > self._ilqr_v_stop_tol
         obs_col_out = jnp.any(cols) | not_stopped
@@ -409,9 +434,10 @@ class AccTractorTrailer2d(TractorTrailer2d):
         return obs_col_out, hitch_out
 
     @partial(jax.jit, static_argnums=(0,))
-    def shielded_rollout(self, q, q_proposed):
+    def shielded_rollout(self, q, q_proposed, cone_discount=1.0):
         """
-        Shielded rollout for acceleration dynamics with optional tube tightening and Stage-2 iLQR backup.
+        Shielded rollout for acceleration dynamics with optional tube tightening,
+        exponentially discounted uncertainty cone, and Stage-2 iLQR backup.
         
         Logic:
         1. Stage 1: Fast braking rollout check (single-step if stopped, multi-step rollout if moving).
@@ -421,6 +447,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
         """
         # Step 1: Use pre-computed proposed state (already computed via euler in step function)
         q_new = q_proposed
+        cone_discount = jnp.asarray(cone_discount, dtype=jnp.float32)
         
         # Step 2: Stage-1 fast braking safety check
         v_new = q_new[4]
@@ -430,7 +457,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
             jnp.abs(v_new) <= self._v_threshold,
             self._check_safety_single_step,
             self._check_safety_with_rollout,
-            (q_new, v_new)
+            (q_new, v_new, cone_discount)
         )
 
         # Stage-2 vectorized iLQR backup fallback (active only when opted in)
@@ -443,7 +470,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
                 stage1_unsafe,
                 self._verify_ilqr_stage2,
                 lambda _: (obstacle_collision, hitch_violation),
-                q_new,
+                (q_new, cone_discount),
             )
         
         # Step 4: Return q_new if safe, otherwise apply backup control for this step
@@ -462,9 +489,13 @@ class AccTractorTrailer2d(TractorTrailer2d):
     @partial(jax.jit, static_argnums=(0,))
     def _check_safety_single_step(self, data):
         """Check safety for just the single step case"""
-        q_new, v_new = data
-        obs_m = self._r_margin_step0 if self.enable_robust_shielding else 0.0
-        hitch_m = self._b_margin_step0 if self.enable_robust_shielding else 0.0
+        if len(data) == 3:
+            q_new, v_new, cone_discount = data
+        else:
+            q_new, v_new = data
+            cone_discount = jnp.float32(1.0)
+        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         obstacle_collision = self.check_obstacle_collision(
             q_new[:4], self.obs_circles, self.obs_rectangles, False, obs_m
         )
@@ -534,9 +565,13 @@ class AccTractorTrailer2d(TractorTrailer2d):
     @partial(jax.jit, static_argnums=(0,))
     def _check_safety_with_rollout(self, data):
         """Check safety during rollout until stop (for safety prediction)"""
-        q_new, v_new = data
-        obs_m0 = self._r_margin_step0 if self.enable_robust_shielding else 0.0
-        hitch_m0 = self._b_margin_step0 if self.enable_robust_shielding else 0.0
+        if len(data) == 3:
+            q_new, v_new, cone_discount = data
+        else:
+            q_new, v_new = data
+            cone_discount = jnp.float32(1.0)
+        obs_m0 = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        hitch_m0 = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         
         # Check safety of q_new first
         obstacle_collision_new = self.check_obstacle_collision(
@@ -545,7 +580,10 @@ class AccTractorTrailer2d(TractorTrailer2d):
         hitch_violation_new = self.check_hitch_violation(q_new[:4], hitch_m0)
         
         if self.enable_robust_shielding:
-            scan_margins = (self._r_margin_rollout, self._b_margin_rollout)
+            scan_margins = (
+                cone_discount * self._r_margin_rollout,
+                cone_discount * self._b_margin_rollout,
+            )
             init_carry_rob = (q_new, False, obstacle_collision_new, hitch_violation_new)
             (q_final, _, obstacle_collision_any, hitch_violation_any), _ = jax.lax.scan(
                 self._rollout_step_robust, init_carry_rob, scan_margins

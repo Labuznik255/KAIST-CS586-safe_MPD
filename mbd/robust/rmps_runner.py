@@ -116,6 +116,42 @@ def _check_goal_reached(
     return reached, pos_err, ang_err
 
 
+def _check_in_slot_any_heading(
+    env: Any,
+    x_final: np.ndarray,
+    x_goal: np.ndarray,
+    pos_tol: float,
+) -> bool:
+    """
+    Diagnostic check: True if `x_final` is within `pos_tol` of `x_goal[:2]` regardless
+    of heading, OR (in `case="parking"`) both tractor and trailer centers lie inside the
+    target parking bay bounding box (distinguishing nose-first entry from missing the slot).
+    """
+    if float(np.linalg.norm(x_final[:2] - x_goal[:2])) <= pos_tol:
+        return True
+    env_cfg = getattr(env, "env", None)
+    if env_cfg is not None and getattr(env_cfg, "case", None) == "parking" and hasattr(env_cfg, "parking_config"):
+        pc = env_cfg.parking_config
+        target_spaces = pc.get("target_spaces", [])
+        if target_spaces:
+            centers = [env_cfg.get_parking_space_center(s) for s in target_spaces]
+            sw = float(pc.get("space_width", 3.5))
+            sl = float(pc.get("space_length", 7.0))
+            tx = float(np.mean([c[0] for c in centers]))
+            x_lo, x_hi = tx - 0.5 * sw, tx + 0.5 * sw
+            y_lo = float(min(c[1] for c in centers)) - 0.5 * sl
+            y_hi = float(max(c[1] for c in centers)) + 0.5 * sl
+            px, py, th1, th2 = [float(v) for v in x_final[:4]]
+            hx = px - float(env.lh) * np.cos(th1)
+            hy = py - float(env.lh) * np.sin(th1)
+            trx = hx - float(env.l2) * np.cos(th2)
+            try_ = hy - float(env.l2) * np.sin(th2)
+            in_x = (x_lo <= px <= x_hi) and (x_lo <= trx <= x_hi)
+            in_y = (y_lo <= py <= y_hi) and (y_lo <= try_ <= y_hi)
+            return bool(in_x and in_y)
+    return False
+
+
 def _extract_tube_arrays(tube_data: dict[str, Any] | None, length: int) -> tuple[np.ndarray, np.ndarray]:
     if tube_data is None:
         return np.zeros(length, dtype=np.float64), np.zeros(length, dtype=np.float64)
@@ -141,6 +177,9 @@ def _prepare_online_tubes(
     T_bak: int,
     pert_level: int,
     use_delay_compensation: bool,
+    enable_discounted_cone: bool | None = None,
+    cone_discount_gamma: float | None = None,
+    cone_min_scale: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build online NMPC tube schedules `(r_eval, b_eval)` of length `T_bak + 1`.
@@ -151,6 +190,10 @@ def _prepare_online_tubes(
       at cruise speeds.
     - For Level 2 (time-invariant link-length uncertainty), adds a geometric length
       cushion so perturbed tractor/trailer dimensions stay collision-free.
+    - When `enable_discounted_cone=True`, applies exponential discounting
+      `d(j) = max(cone_min_scale, cone_discount_gamma ** (j - 1))` for `j = 1..T_bak`,
+      keeping full immediate safety at `j = 1` (`d(1) = 1.0`) while smoothly shrinking
+      deeper lookahead tube inflation so tight parking corridors remain feasible.
     """
     r_base, b_base = _extract_tube_arrays(tube_data, T_bak + 1)
     r_eval = _shift_tube_for_delay(r_base) if use_delay_compensation else r_base.copy()
@@ -173,6 +216,28 @@ def _prepare_online_tubes(
     # Cap hitch tightening so NMPC always retains >= 70% of physical phi_max
     phi_cap = 0.30 * float(getattr(env, "phi_max", np.deg2rad(40.0)))
     b_eval[1:] = np.minimum(b_eval[1:], phi_cap)
+
+    disc_on = (
+        bool(getattr(env, "enable_discounted_cone", False))
+        if enable_discounted_cone is None
+        else bool(enable_discounted_cone)
+    )
+    if disc_on and r_eval.size > 1:
+        gamma = (
+            float(getattr(env, "cone_discount_gamma", 0.92))
+            if cone_discount_gamma is None
+            else float(cone_discount_gamma)
+        )
+        min_sc = (
+            float(getattr(env, "cone_min_scale", 0.0))
+            if cone_min_scale is None
+            else float(cone_min_scale)
+        )
+        ks = np.arange(r_eval.size - 1, dtype=np.float64)  # j - 1 = 0, 1, ..., T_bak - 1
+        weights = np.maximum(min_sc, np.power(gamma, ks))
+        r_eval[1:] = r_eval[1:] * weights
+        b_eval[1:] = b_eval[1:] * weights
+
     return r_eval, b_eval
 
 
@@ -647,6 +712,11 @@ def run_rmps_episode(
     comp_times_arr = np.asarray(computation_times, dtype=np.float64)
 
     final_pos_error = float(np.linalg.norm(states_arr[-1, :2] - x_goal[:2]))
+    _, _, final_ang_err = _check_goal_reached(states_arr[-1], x_goal, pos_tol, ang_tol, v_tol)
+    final_heading_error_deg = float(np.rad2deg(final_ang_err))
+    in_slot_any_heading = bool(
+        goal_reached or _check_in_slot_any_heading(env, states_arr[-1], x_goal, pos_tol)
+    )
     min_clearance = float(np.min(clearances_arr))
 
     result: dict[str, Any] = {
@@ -658,8 +728,10 @@ def run_rmps_episode(
         "collision": bool(any_collision),
         "hitch_violation": bool(any_hitch_violation),
         "goal_reached": bool(goal_reached),
+        "in_slot_any_heading": in_slot_any_heading,
         "termination_reason": termination_reason,
         "final_pos_error": final_pos_error,
+        "final_heading_error_deg": final_heading_error_deg,
         "min_clearance": min_clearance,
         "clearances": clearances_arr,
         "computation_times": comp_times_arr,

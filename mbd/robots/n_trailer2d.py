@@ -185,6 +185,7 @@ class NTrailer2d(TractorTrailer2d):
             jnp.zeros(2, dtype=self.x0.dtype),
             jnp.array(False),
             rng,
+            jnp.array(0, dtype=jnp.int32),
         )
 
     def set_init_pos(self, x=None, y=None, dx=None, dy=None, theta1=0.0, theta2=0.0):
@@ -463,6 +464,20 @@ class NTrailer2d(TractorTrailer2d):
                       jnp.where((self.motion_preference == -1) | (self.motion_preference == -2), d_la,
                                 jnp.minimum(d_tr, d_la)))
         r_pos = 1.0 - (jnp.clip(d, 0., self.terminal_reward_threshold) / self.terminal_reward_threshold) ** 2
+        if self.terminal_heading_weight > 0.0:
+            thetag0 = self.xg[2]
+            thetag_last = self.xg[-1]
+            wrap_pi = lambda a: jnp.arctan2(jnp.sin(a), jnp.cos(a))
+            e0_dir = wrap_pi(theta0 - thetag0)
+            el_dir = wrap_pi(q[-1] - thetag_last)
+            e0_off = wrap_pi(theta0 - thetag0 - jnp.pi)
+            el_off = wrap_pi(q[-1] - thetag_last - jnp.pi)
+            use_dir = (jnp.abs(e0_dir) + jnp.abs(el_dir)) < (jnp.abs(e0_off) + jnp.abs(el_off))
+            e0 = jnp.where(self.motion_preference == 0, jnp.where(use_dir, e0_dir, e0_off), e0_dir)
+            el = jnp.where(self.motion_preference == 0, jnp.where(use_dir, el_dir, el_off), el_dir)
+            r_hdg = 0.25 * ((1.0 + jnp.cos(e0)) + (1.0 + jnp.cos(el)))
+            w_h = jnp.float32(self.terminal_heading_weight)
+            return r_pos * (1.0 - w_h * (1.0 - r_hdg))
         return r_pos
 
     @property

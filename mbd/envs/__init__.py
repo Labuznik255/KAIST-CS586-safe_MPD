@@ -38,6 +38,7 @@ def get_env(
     heading_reward_weight=0.5,
     terminal_reward_threshold=10.0,
     terminal_reward_weight=1.0,
+    terminal_heading_weight=0.0,
     ref_pos_weight=0.3,
     ref_theta1_weight=0.5,
     ref_theta2_weight=0.2,
@@ -60,6 +61,9 @@ def get_env(
     tube_hitch_margin=0.0,
     enable_ilqr_backup: bool = False,
     ilqr_iters: int = 4,
+    enable_discounted_cone: bool = False,
+    cone_discount_gamma: float = 0.92,
+    cone_min_scale: float = 0.0,
 ):
     perturbation_kwargs = dict(
         perturbation_level=perturbation_level,
@@ -80,6 +84,9 @@ def get_env(
         tube_hitch_margin=tube_hitch_margin,
         enable_ilqr_backup=enable_ilqr_backup,
         ilqr_iters=ilqr_iters,
+        enable_discounted_cone=enable_discounted_cone,
+        cone_discount_gamma=cone_discount_gamma,
+        cone_min_scale=cone_min_scale,
     )
     if env_name == "tt2d":
         if num_trailers == 0:
@@ -117,6 +124,7 @@ def get_env(
                 heading_reward_weight=heading_reward_weight,
                 terminal_reward_threshold=terminal_reward_threshold,
                 terminal_reward_weight=terminal_reward_weight,
+                terminal_heading_weight=terminal_heading_weight,
                 ref_pos_weight=ref_pos_weight,
                 ref_theta1_weight=ref_theta1_weight,
                 ref_theta2_weight=ref_theta2_weight,
@@ -158,6 +166,7 @@ def get_env(
                 heading_reward_weight=heading_reward_weight,
                 terminal_reward_threshold=terminal_reward_threshold,
                 terminal_reward_weight=terminal_reward_weight,
+                terminal_heading_weight=terminal_heading_weight,
                 ref_pos_weight=ref_pos_weight,
                 ref_theta1_weight=ref_theta1_weight,
                 ref_theta2_weight=ref_theta2_weight,
@@ -198,6 +207,7 @@ def get_env(
             heading_reward_weight=heading_reward_weight,
             terminal_reward_threshold=terminal_reward_threshold,
             terminal_reward_weight=terminal_reward_weight,
+            terminal_heading_weight=terminal_heading_weight,
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,
@@ -240,6 +250,7 @@ def get_env(
             heading_reward_weight=heading_reward_weight,
             terminal_reward_threshold=terminal_reward_threshold,
             terminal_reward_weight=terminal_reward_weight,
+            terminal_heading_weight=terminal_heading_weight,
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,
@@ -280,6 +291,7 @@ def get_env(
             heading_reward_weight=heading_reward_weight,
             terminal_reward_threshold=terminal_reward_threshold,
             terminal_reward_weight=terminal_reward_weight,
+            terminal_heading_weight=terminal_heading_weight,
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,
@@ -323,6 +335,7 @@ def get_env(
             heading_reward_weight=heading_reward_weight,
             terminal_reward_threshold=terminal_reward_threshold,
             terminal_reward_weight=terminal_reward_weight,
+            terminal_heading_weight=terminal_heading_weight,
             ref_pos_weight=ref_pos_weight,
             ref_theta1_weight=ref_theta1_weight,
             ref_theta2_weight=ref_theta2_weight,  # Will be ignored by bicycle model

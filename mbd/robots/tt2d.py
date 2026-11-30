@@ -39,6 +39,7 @@ class State:
     applied_action: jnp.ndarray
     in_backup_mode: jnp.ndarray
     rng: jax.Array
+    step_idx: jnp.ndarray = struct.field(default_factory=lambda: jnp.array(0, dtype=jnp.int32))
 
     
 class TractorTrailer2d:
@@ -53,7 +54,7 @@ class TractorTrailer2d:
                  max_w_theta=0.75, hitch_angle_weight=0.2, l1=3.23, l2=2.9, lh=1.15, lf1=0.9, lr=1.848, lf2=1.42, lr2=3.225, 
                  tractor_width=2.0, trailer_width=2.5, v_max=3.0, delta_max_deg=55.0,
                  d_thr_factor=1.0, k_switch=2.5, steering_weight=0.05, preference_penalty_weight=0.05,
-                 heading_reward_weight=0.5, terminal_reward_threshold=10.0, terminal_reward_weight=1.0, ref_pos_weight=0.3, ref_theta1_weight=0.5, ref_theta2_weight=0.2,
+                 heading_reward_weight=0.5, terminal_reward_threshold=10.0, terminal_reward_weight=1.0, terminal_heading_weight=0.0, ref_pos_weight=0.3, ref_theta1_weight=0.5, ref_theta2_weight=0.2,
                  num_trailers: int = 1,
                  perturbation_level: int = 0,
                  perturbation_seed: int = 123,
@@ -70,7 +71,10 @@ class TractorTrailer2d:
                  tube_obstacle_margin=0.0,
                  tube_hitch_margin=0.0,
                  enable_ilqr_backup: bool = False,
-                 ilqr_iters: int = 4):
+                 ilqr_iters: int = 4,
+                 enable_discounted_cone: bool = False,
+                 cone_discount_gamma: float = 0.92,
+                 cone_min_scale: float = 0.0):
         # Time parameters
         self.dt = dt
         self.H = H
@@ -141,6 +145,9 @@ class TractorTrailer2d:
             enable_robust_shielding=enable_robust_shielding,
             enable_ilqr_backup=enable_ilqr_backup,
             ilqr_iters=ilqr_iters,
+            enable_discounted_cone=enable_discounted_cone,
+            cone_discount_gamma=cone_discount_gamma,
+            cone_min_scale=cone_min_scale,
         )
         
         # Input constraints (configurable)
@@ -157,6 +164,7 @@ class TractorTrailer2d:
         self.heading_reward_weight = heading_reward_weight  # weight for heading reward calculation
         self.terminal_reward_threshold = terminal_reward_threshold  # position error threshold for terminal reward
         self.terminal_reward_weight = terminal_reward_weight  # weight for terminal reward at final state
+        self.terminal_heading_weight = max(0.0, float(terminal_heading_weight))  # opt-in heading alignment weight in terminal reward
         
         
         
@@ -468,10 +476,22 @@ class TractorTrailer2d:
         enable_robust_shielding: bool = False,
         enable_ilqr_backup: bool = False,
         ilqr_iters: int = 4,
+        enable_discounted_cone: bool = False,
+        cone_discount_gamma: float = 0.92,
+        cone_min_scale: float = 0.0,
     ):
         self.enable_robust_shielding = bool(enable_robust_shielding)
         self.enable_ilqr_backup = bool(enable_ilqr_backup)
         self.ilqr_iters = max(1, int(ilqr_iters))
+        gamma_f = float(cone_discount_gamma)
+        if not (0.0 < gamma_f <= 1.0):
+            raise ValueError(f"cone_discount_gamma must be in (0, 1]; got {gamma_f}")
+        min_scale_f = float(cone_min_scale)
+        if not (0.0 <= min_scale_f <= 1.0):
+            raise ValueError(f"cone_min_scale must be in [0, 1]; got {min_scale_f}")
+        self.enable_discounted_cone = bool(enable_discounted_cone)
+        self.cone_discount_gamma = gamma_f
+        self.cone_min_scale = min_scale_f
         self.tube_obstacle_margin_raw = self._parse_margin_array(r_tube)
         self.tube_hitch_margin_raw = self._parse_margin_array(b_hitch)
         self._r_margin_step0 = self._compute_step0_margin(
@@ -486,6 +506,19 @@ class TractorTrailer2d:
         self._b_margin_step0 = b_step0
         self._clear_safety_jit_caches()
 
+    def _compute_cone_discount(self, step_idx: jax.Array) -> jax.Array:
+        """
+        Compute pure-JAX exponential uncertainty cone discount factor d(k) = max(d_min, gamma^k).
+        Returns 1.0 identically when `enable_discounted_cone=False`.
+        """
+        if not self.enable_discounted_cone:
+            return jnp.float32(1.0)
+        k_f = jnp.maximum(jnp.asarray(step_idx, dtype=jnp.float32), jnp.float32(0.0))
+        return jnp.maximum(
+            jnp.float32(self.cone_min_scale),
+            jnp.float32(self.cone_discount_gamma) ** k_f,
+        )
+
     def set_robust_margins(
         self,
         r_tube=0.0,
@@ -493,6 +526,9 @@ class TractorTrailer2d:
         enable_robust_shielding: bool = True,
         enable_ilqr_backup: bool | None = None,
         ilqr_iters: int | None = None,
+        enable_discounted_cone: bool | None = None,
+        cone_discount_gamma: float | None = None,
+        cone_min_scale: float | None = None,
     ):
         """
         Update reachable-tube obstacle and hitch tightening margins and clear all JIT caches.
@@ -505,6 +541,9 @@ class TractorTrailer2d:
             enable_robust_shielding=enable_robust_shielding,
             enable_ilqr_backup=self.enable_ilqr_backup if enable_ilqr_backup is None else enable_ilqr_backup,
             ilqr_iters=self.ilqr_iters if ilqr_iters is None else ilqr_iters,
+            enable_discounted_cone=self.enable_discounted_cone if enable_discounted_cone is None else enable_discounted_cone,
+            cone_discount_gamma=self.cone_discount_gamma if cone_discount_gamma is None else cone_discount_gamma,
+            cone_min_scale=self.cone_min_scale if cone_min_scale is None else cone_min_scale,
         )
         try:
             import mbd.planners.mbd_planner as _mp
@@ -554,6 +593,7 @@ class TractorTrailer2d:
             jnp.zeros(2, dtype=self.x0.dtype),
             jnp.array(False),
             rng,
+            jnp.array(0, dtype=jnp.int32),
         )
     
     @partial(jax.jit, static_argnums=(0,))
@@ -733,14 +773,15 @@ class TractorTrailer2d:
         else:
             # Use original conditional logic for non-projection/non-guidance methods
             q_proposed = euler(self.tractor_trailer_dynamics, q, u_scaled, self.dt)
+            cone_discount = self._compute_cone_discount(state.step_idx)
             
             def use_shielded_rollout_fn(args):
-                q_prop, = args
-                return self._step_with_shielded_rollout((q, q_prop))
+                q_prop, disc = args
+                return self._step_with_shielded_rollout((q, q_prop, disc))
             
             def use_naive_penalty_fn(args):
-                q_prop, = args
-                return self._step_without_shielded_rollout(q_prop)
+                q_prop, disc = args
+                return self._step_without_shielded_rollout((q_prop, disc))
             
             # Select method based on shielded rollout flags
             use_shielded_rollout = self.enable_shielded_rollout_collision | self.enable_shielded_rollout_hitch
@@ -749,7 +790,7 @@ class TractorTrailer2d:
                 use_shielded_rollout,
                 use_shielded_rollout_fn,
                 use_naive_penalty_fn,
-                (q_proposed,)
+                (q_proposed, cone_discount)
             )
             q_reward = q_final  # For other methods, q_reward = q_final
 
@@ -776,19 +817,29 @@ class TractorTrailer2d:
         # NOTE: since apply fallback for all time steps drop the sample efficiency too much, we allow shielded 
         rng_next, _ = jax.random.split(state.rng)
         return state.replace(pipeline_state=q_final, obs=q_final, reward=jnp.asarray(reward, dtype=q_final.dtype), done=jnp.array(0.0, dtype=q_final.dtype),
-                              applied_action=applied_action, in_backup_mode=backup_active_prev, rng=rng_next)
+                              applied_action=applied_action, in_backup_mode=backup_active_prev, rng=rng_next,
+                              step_idx=state.step_idx + jnp.int32(1))
 
     @partial(jax.jit, static_argnums=(0,))
     def _step_with_shielded_rollout(self, data):
         """Step function with shielded rollout enabled"""
-        q, q_proposed = data
-        return self.shielded_rollout(q, q_proposed)
+        if len(data) == 3:
+            q, q_proposed, cone_discount = data
+        else:
+            q, q_proposed = data
+            cone_discount = jnp.float32(1.0)
+        return self.shielded_rollout(q, q_proposed, cone_discount)
     
     @partial(jax.jit, static_argnums=(0,))
-    def _step_without_shielded_rollout(self, q_proposed):
+    def _step_without_shielded_rollout(self, data):
         """Step function with simple forward dynamics (no shielded rollout)"""
-        obs_m = self._r_margin_step0 if self.enable_robust_shielding else 0.0
-        hitch_m = self._b_margin_step0 if self.enable_robust_shielding else 0.0
+        if isinstance(data, tuple) and len(data) == 2:
+            q_proposed, cone_discount = data
+        else:
+            q_proposed = data
+            cone_discount = jnp.float32(1.0)
+        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         # Check collision and hitch violations on q_proposed (for penalty computation)
         obstacle_collision = self.check_obstacle_collision(
             q_proposed, self.obs_circles, self.obs_rectangles, False, obs_m
@@ -798,14 +849,14 @@ class TractorTrailer2d:
         return q_proposed, obstacle_collision, hitch_violation
 
     @partial(jax.jit, static_argnums=(0,))
-    def shielded_rollout(self, q, q_proposed):
+    def shielded_rollout(self, q, q_proposed, cone_discount=1.0):
         """
         Shielded rollout for kinematic dynamics.
         This extracts the existing safety logic into a reusable function.
         Returns both final state and collision/violation flags to avoid recomputation.
         """
-        obs_m = self._r_margin_step0 if self.enable_robust_shielding else 0.0
-        hitch_m = self._b_margin_step0 if self.enable_robust_shielding else 0.0
+        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         # Check obstacle collision and hitch angle violation separately
         obstacle_collision = self.check_obstacle_collision(
             q_proposed, self.obs_circles, self.obs_rectangles, False, obs_m
@@ -1199,12 +1250,14 @@ class TractorTrailer2d:
     def get_terminal_reward(self, q):
         """
         Terminal reward computed at final state without logistic switch.
-        Equal weighting (0.5) for position and heading rewards.
+        Uses positional reward `r_pos` and an optional proximity-gated heading alignment
+        factor controlled by `self.terminal_heading_weight` (default 0.0 -> pure `r_pos`).
         """
         # ---------------------------------------------------------------
         # 0. convenience shorthands
         px, py, theta1, theta2 = q
-        thetag = self.xg[2]  # goal heading
+        thetag1 = self.xg[2]
+        thetag2 = self.xg[3]
         tractor_pos = jnp.array([px + self.l1 * jnp.cos(theta1), py + self.l1 * jnp.sin(theta1)])
         tractor_goal = self.xg[:2]
         
@@ -1226,32 +1279,32 @@ class TractorTrailer2d:
         d_pos = jnp.where(use_tractor_tracking, d_pos_tractor, d_pos_trailer)
         r_pos = 1.0 - (jnp.clip(d_pos, 0., self.terminal_reward_threshold) / self.terminal_reward_threshold) ** 2
         
-        # # ---------------------------------------------------------------
-        # # 2. heading-to-goal alignment
-        # wrap_pi = lambda a: (a + jnp.pi) % (2.*jnp.pi) - jnp.pi
-        
-        # # Handle angle errors based on motion preference
-        # e_theta1_direct = wrap_pi(theta1 - thetag)
-        # e_theta2_direct = wrap_pi(theta2 - thetag)
-        # total_err_direct = jnp.abs(e_theta1_direct) + jnp.abs(e_theta2_direct)
-        
-        # # Try offset by π (opposite orientation) 
-        # e_theta1_offset = wrap_pi(theta1 - thetag - jnp.pi)
-        # e_theta2_offset = wrap_pi(theta2 - thetag - jnp.pi)
-        # total_err_offset = jnp.abs(e_theta1_offset) + jnp.abs(e_theta2_offset)
-        
-        # # Choose orientation with smaller total error (for no preference case)
-        # use_direct = total_err_direct < total_err_offset
-        # e_theta1_wrapped = jnp.where(use_direct, e_theta1_direct, e_theta1_offset)
-        # e_theta2_wrapped = jnp.where(use_direct, e_theta2_direct, e_theta2_offset)
-        
-        # r_hdg = self.heading_reward_weight * (1.0 - (jnp.abs(e_theta1) / self.theta_max) ** 2
-        #               + 1.0 - (jnp.abs(e_theta2) / self.theta_max) ** 2)
-        
         # ---------------------------------------------------------------
-        # 3. terminal reward, currently only using position reward
-        terminal_reward = r_pos
-        return terminal_reward
+        # 2. opt-in smooth heading-to-goal alignment (zero overhead / identical when weight == 0.0)
+        if self.terminal_heading_weight > 0.0:
+            wrap_pi = lambda a: jnp.arctan2(jnp.sin(a), jnp.cos(a))
+            e_theta1_direct = wrap_pi(theta1 - thetag1)
+            e_theta2_direct = wrap_pi(theta2 - thetag2)
+
+            e_theta1_offset = wrap_pi(theta1 - thetag1 - jnp.pi)
+            e_theta2_offset = wrap_pi(theta2 - thetag2 - jnp.pi)
+            use_direct = (jnp.abs(e_theta1_direct) + jnp.abs(e_theta2_direct)) < (
+                jnp.abs(e_theta1_offset) + jnp.abs(e_theta2_offset)
+            )
+            e_theta1_wrapped = jnp.where(use_direct, e_theta1_direct, e_theta1_offset)
+            e_theta2_wrapped = jnp.where(use_direct, e_theta2_direct, e_theta2_offset)
+
+            no_preference = self.motion_preference == 0
+            e_theta1 = jnp.where(no_preference, e_theta1_wrapped, e_theta1_direct)
+            e_theta2 = jnp.where(no_preference, e_theta2_wrapped, e_theta2_direct)
+
+            # Smooth C^inf alignment score in [0, 1]: 1.0 when aligned, 0.0 when 180 deg reversed
+            r_hdg = 0.25 * ((1.0 + jnp.cos(e_theta1)) + (1.0 + jnp.cos(e_theta2)))
+            w_h = jnp.float32(self.terminal_heading_weight)
+            # Proximity-gated so aligning far from the slot never creates a local minimum
+            return r_pos * (1.0 - w_h * (1.0 - r_hdg))
+
+        return r_pos
 
     
     @partial(jax.jit, static_argnums=(0,))

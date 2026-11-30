@@ -93,8 +93,13 @@ When `enable_robust_shielding=True`, Safe-MPD plans directly inside the tightene
    - In every denoising step, candidate trajectories whose $t=0$ state or initial action is already unsafe/shielded under tightened step-0 margins have their softmax sampling weights zeroed out (with safe fallback if no sample survives).
 4. **Optional Stage-2 Vectorized JAX iLQR Backup (`mbd/robust/ilqr_backup.py`)**:
    - Opt-in via `enable_ilqr_backup=True`. When Stage-1 straight braking reports unsafe, a fixed-iteration branchless `jax.lax.scan` Levenberg-Marquardt iLQR solver (`solve_ilqr_backup`) searches for a steered braking trajectory to stop and verifies it against exact tightened SAT and hitch checks.
-5. **JIT Cache Safety & Zero-Recompilation Replanning**:
-   - `run_diffusion` keys `_jit_function_cache` by `env_sig` — including `id(env)`, `enable_robust_shielding`, `enable_ilqr_backup`, `ilqr_iters`, step-0 margins, full rollout margin schedules (`_r_margin_rollout`, `_b_margin_rollout`), and diffusion schedule `(Ndiffuse, beta0, betaT)` — ensuring switching between `baseline` and `rmps_replan` or across levels always compiles the right graph.
+5. **Optional Discounted Uncertainty Cone (`enable_discounted_cone`)**:
+   - In tight parking corridors and narrow goal bays, enforcing full long-horizon margins (`r_tube`, `b_hitch`) at every future rollout step can over-restrict or empty the feasible parking funnel.
+   - When opted in (`enable_discounted_cone=True`, configured by `cone_discount_gamma` $\gamma \in (0, 1]$ or `--cone-lambda` $\lambda$ with $\gamma = e^{-\lambda}$, and optional floor `cone_min_scale` $d_{\min} \in [0, 1]$):
+     - Safe-MPD tracks the rollout step `State.step_idx` ($k = 0, \dots, H-1$) in pure JAX and multiplies both step-0 and braking-rollout/iLQR margins by $d(k) = \max(d_{\min}, \gamma^k)$. Immediate step $k = 0$ retains 100% full conservative safety ($d(0) = 1.0$), while deeper horizon steps smoothly shrink so tight parking maneuvers remain optimizable.
+     - Online `_prepare_online_tubes` scales backup lookahead steps $j = 1, \dots, T_{\text{bak}}$ by $\max(d_{\min}, \gamma^{j-1})$, keeping full immediate protection at $j = 1$ while smoothly tapering deeper backup inflation.
+6. **JIT Cache Safety & Zero-Recompilation Replanning**:
+   - `run_diffusion` keys `_jit_function_cache` by `env_sig` — including `id(env)`, `enable_robust_shielding`, `enable_ilqr_backup`, `ilqr_iters`, `enable_discounted_cone`, `cone_discount_gamma`, `cone_min_scale`, step-0 margins, full rollout margin schedules (`_r_margin_rollout`, `_b_margin_rollout`), and diffusion schedule `(Ndiffuse, beta0, betaT)` — ensuring switching between `baseline` and `rmps_replan` or across levels/cone settings always compiles the right graph.
    - `run_diffusion(..., x_init=...)` and `SafeMPDPlanner.plan(x_init, x_goal)` override `state_init` dynamically without mutating `env.x0` or clearing `env.reset` JIT caches, so online replans reuse the compiled XLA kernels immediately.
 
 ---

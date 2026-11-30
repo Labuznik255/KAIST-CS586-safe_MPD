@@ -85,6 +85,7 @@ class KinematicBicycle2d(TractorTrailer2d):
             jnp.zeros(2, dtype=self.x0.dtype),
             jnp.array(False),
             rng,
+            jnp.array(0, dtype=jnp.int32),
         )
     
     @partial(jax.jit, static_argnums=(0,))
@@ -346,15 +347,25 @@ class KinematicBicycle2d(TractorTrailer2d):
 
     @partial(jax.jit, static_argnums=(0,))
     def get_terminal_reward(self, q):
-        """Terminal reward for bicycle model - only position tracking."""
+        """Terminal reward for bicycle model with optional heading alignment."""
         px, py, theta1 = q
         tractor_pos = jnp.array([px + self.l1 * jnp.cos(theta1), py + self.l1 * jnp.sin(theta1)])
         tractor_goal = self.xg[:2]
         
-        # Positional reward only
         d_pos = jnp.linalg.norm(tractor_pos - tractor_goal)
         r_pos = 1.0 - (jnp.clip(d_pos, 0., self.terminal_reward_threshold) / self.terminal_reward_threshold) ** 2
-        
+
+        if self.terminal_heading_weight > 0.0:
+            thetag = self.xg[2]
+            wrap_pi = lambda a: jnp.arctan2(jnp.sin(a), jnp.cos(a))
+            e_dir = wrap_pi(theta1 - thetag)
+            e_off = wrap_pi(theta1 - thetag - jnp.pi)
+            e_wrap = jnp.where(jnp.abs(e_dir) < jnp.abs(e_off), e_dir, e_off)
+            e_th = jnp.where(self.motion_preference == 0, e_wrap, e_dir)
+            r_hdg = 0.5 * (1.0 + jnp.cos(e_th))
+            w_h = jnp.float32(self.terminal_heading_weight)
+            return r_pos * (1.0 - w_h * (1.0 - r_hdg))
+
         return r_pos
 
     @property

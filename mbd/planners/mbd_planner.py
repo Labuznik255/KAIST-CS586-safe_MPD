@@ -99,6 +99,7 @@ class MBDConfig:
     # terminal reward
     terminal_reward_threshold: float = 20.0  # position error threshold for terminal reward
     terminal_reward_weight: float = 5.0  # weight for terminal reward at final state
+    terminal_heading_weight: float = 0.0  # opt-in heading alignment weight in terminal reward (0.0 = legacy pure position)
     # reward shaping parameters
     d_thr_factor: float = 1.0  # multiplier for distance threshold (multiplied by rig length)
     k_switch: float = 2.5  # slope of logistic switch for position/heading reward blending
@@ -136,6 +137,10 @@ class MBDConfig:
     tube_hitch_margin: float | tuple = 0.0
     enable_ilqr_backup: bool = False
     ilqr_iters: int = 4
+    # opt-in exponentially discounted uncertainty cone along rollout/lookahead horizon
+    enable_discounted_cone: bool = False
+    cone_discount_gamma: float = 0.92
+    cone_min_scale: float = 0.0
 
 
 def _coerce_margin_config(val):
@@ -204,6 +209,7 @@ def dict_to_config_obj(config_dict):
         heading_reward_weight=float(config_dict.get("heading_reward_weight", 0.5)),
         terminal_reward_threshold=float(config_dict.get("terminal_reward_threshold", 10.0)),
         terminal_reward_weight=float(config_dict.get("terminal_reward_weight", 1.0)),
+        terminal_heading_weight=float(config_dict.get("terminal_heading_weight", 0.0)),
         ref_pos_weight=float(config_dict.get("ref_pos_weight", 0.3)),
         ref_theta1_weight=float(config_dict.get("ref_theta1_weight", 0.5)),
         ref_theta2_weight=float(config_dict.get("ref_theta2_weight", 0.2)),
@@ -228,6 +234,9 @@ def dict_to_config_obj(config_dict):
         tube_hitch_margin=_coerce_margin_config(config_dict.get("tube_hitch_margin", 0.0)),
         enable_ilqr_backup=bool(config_dict.get("enable_ilqr_backup", False)),
         ilqr_iters=int(config_dict.get("ilqr_iters", 4)),
+        enable_discounted_cone=bool(config_dict.get("enable_discounted_cone", False)),
+        cone_discount_gamma=float(config_dict.get("cone_discount_gamma", 0.92)),
+        cone_min_scale=float(config_dict.get("cone_min_scale", 0.0)),
     )
 
 
@@ -279,6 +288,9 @@ def run_diffusion(args=None, env=None, x_init=None):
         want_rob = bool(getattr(args, "enable_robust_shielding", False))
         want_ilqr = bool(getattr(args, "enable_ilqr_backup", False))
         want_iters = int(getattr(args, "ilqr_iters", 4))
+        want_disc = bool(getattr(args, "enable_discounted_cone", False))
+        want_gamma = float(getattr(args, "cone_discount_gamma", 0.92))
+        want_min_sc = float(getattr(args, "cone_min_scale", 0.0))
         want_r = np.asarray(getattr(args, "tube_obstacle_margin", 0.0), dtype=np.float32).reshape(-1)
         want_b = np.asarray(getattr(args, "tube_hitch_margin", 0.0), dtype=np.float32).reshape(-1)
         curr_r = getattr(env, "tube_obstacle_margin_raw", np.zeros(1, dtype=np.float32))
@@ -287,6 +299,9 @@ def run_diffusion(args=None, env=None, x_init=None):
             want_rob != bool(getattr(env, "enable_robust_shielding", False))
             or want_ilqr != bool(getattr(env, "enable_ilqr_backup", False))
             or want_iters != int(getattr(env, "ilqr_iters", 4))
+            or want_disc != bool(getattr(env, "enable_discounted_cone", False))
+            or abs(want_gamma - float(getattr(env, "cone_discount_gamma", 0.92))) > 1e-6
+            or abs(want_min_sc - float(getattr(env, "cone_min_scale", 0.0))) > 1e-6
             or want_r.shape != curr_r.shape
             or not np.allclose(want_r, curr_r)
             or want_b.shape != curr_b.shape
@@ -299,6 +314,9 @@ def run_diffusion(args=None, env=None, x_init=None):
                 enable_robust_shielding=want_rob,
                 enable_ilqr_backup=want_ilqr,
                 ilqr_iters=want_iters,
+                enable_discounted_cone=want_disc,
+                cone_discount_gamma=want_gamma,
+                cone_min_scale=want_min_sc,
             )
             env._robust_margins_manually_set = False
     
@@ -338,6 +356,10 @@ def run_diffusion(args=None, env=None, x_init=None):
         bool(getattr(env, "enable_robust_shielding", False)),
         bool(getattr(env, "enable_ilqr_backup", False)),
         int(getattr(env, "ilqr_iters", 4)),
+        bool(getattr(env, "enable_discounted_cone", False)),
+        round(float(getattr(env, "cone_discount_gamma", 0.92)), 6),
+        round(float(getattr(env, "cone_min_scale", 0.0)), 6),
+        round(float(getattr(env, "terminal_heading_weight", 0.0)), 6),
         round(float(getattr(env, "_r_margin_step0", 0.0)), 6),
         round(float(getattr(env, "_b_margin_step0", 0.0)), 6),
         r_roll_sig,
@@ -1018,6 +1040,7 @@ if __name__ == "__main__":
         heading_reward_weight=config.heading_reward_weight,
         terminal_reward_threshold=config.terminal_reward_threshold,
         terminal_reward_weight=config.terminal_reward_weight,
+        terminal_heading_weight=config.terminal_heading_weight,
         ref_pos_weight=config.ref_pos_weight,
         ref_theta1_weight=config.ref_theta1_weight,
         ref_theta2_weight=config.ref_theta2_weight,
@@ -1038,6 +1061,9 @@ if __name__ == "__main__":
         tube_hitch_margin=config.tube_hitch_margin,
         enable_ilqr_backup=config.enable_ilqr_backup,
         ilqr_iters=config.ilqr_iters,
+        enable_discounted_cone=config.enable_discounted_cone,
+        cone_discount_gamma=config.cone_discount_gamma,
+        cone_min_scale=config.cone_min_scale,
     )
     
     # Set initial position using geometric parameters relative to parking lot

@@ -60,6 +60,9 @@ def build_benchmark_env(
     enable_robust_shielding: bool = False,
     r_tube: float | np.ndarray = 0.0,
     b_hitch: float | np.ndarray = 0.0,
+    enable_discounted_cone: bool = False,
+    cone_discount_gamma: float = 0.92,
+    cone_min_scale: float = 0.0,
 ) -> Any:
     """Build the custom navigation environment from tests/test_mbd.py for AccTractorTrailer2d."""
     env_config = Env(width=32.0, height=32.0, case="navigation")
@@ -79,6 +82,9 @@ def build_benchmark_env(
         enable_robust_shielding=enable_robust_shielding,
         tube_obstacle_margin=r_tube,
         tube_hitch_margin=b_hitch,
+        enable_discounted_cone=enable_discounted_cone,
+        cone_discount_gamma=cone_discount_gamma,
+        cone_min_scale=cone_min_scale,
     )
 
     parking_space_width = 2.5
@@ -326,7 +332,39 @@ def main() -> None:
         help="Skip per-episode rmps_diagnostics.png generation (still saves .npy files & overview PNGs)",
     )
     parser.add_argument("--recalibrate", action="store_true", help="Force offline tube recalibration")
+    parser.add_argument(
+        "--discounted-cone",
+        action="store_true",
+        help="Enable opt-in exponentially discounted uncertainty cone along rollout & NMPC horizons",
+    )
+    parser.add_argument(
+        "--cone-gamma",
+        type=float,
+        default=0.92,
+        help="Per-step exponential decay factor gamma in (0, 1] for --discounted-cone (default: 0.92)",
+    )
+    parser.add_argument(
+        "--cone-lambda",
+        type=float,
+        default=None,
+        help="Optional continuous decay rate lambda >= 0 for --discounted-cone (overrides --cone-gamma via gamma=exp(-lambda))",
+    )
+    parser.add_argument(
+        "--cone-min-scale",
+        type=float,
+        default=0.0,
+        help="Lower floor d_min in [0, 1] on the cone discount factor d(k)=max(d_min, gamma^k) (default: 0.0)",
+    )
     args = parser.parse_args()
+
+    enable_discounted_cone = bool(args.discounted_cone)
+    if args.cone_lambda is not None:
+        if float(args.cone_lambda) < 0.0:
+            raise ValueError(f"--cone-lambda must be >= 0.0; got {args.cone_lambda}")
+        cone_gamma = float(np.exp(-float(args.cone_lambda)))
+    else:
+        cone_gamma = float(args.cone_gamma)
+    cone_min_scale = float(args.cone_min_scale)
 
     selected_variants = tuple(dict.fromkeys(args.variants))
     need_baseline = "baseline" in selected_variants
@@ -396,6 +434,9 @@ def main() -> None:
                     enable_robust_shielding=True,
                     r_tube=r_tube_arr,
                     b_hitch=b_hitch_arr,
+                    enable_discounted_cone=enable_discounted_cone,
+                    cone_discount_gamma=cone_gamma,
+                    cone_min_scale=cone_min_scale,
                 )
                 cfg_t = MBDConfig(
                     env_name="acc_tt2d",
@@ -408,6 +449,9 @@ def main() -> None:
                     enable_robust_shielding=True,
                     tube_obstacle_margin=r_tuple,
                     tube_hitch_margin=b_tuple,
+                    enable_discounted_cone=enable_discounted_cone,
+                    cone_discount_gamma=cone_gamma,
+                    cone_min_scale=cone_min_scale,
                 )
                 tube_plans[(lv, s_idx)] = SafeMPDPlanner(cfg_t, env_t).plan(np.asarray(env_t.x0), np.asarray(env_t.xg))
 
@@ -432,6 +476,9 @@ def main() -> None:
                     enable_robust_shielding=use_tube,
                     r_tube=r_arg,
                     b_hitch=b_arg,
+                    enable_discounted_cone=(enable_discounted_cone and use_tube),
+                    cone_discount_gamma=cone_gamma,
+                    cone_min_scale=cone_min_scale,
                 )
                 cfg = MBDConfig(
                     env_name="acc_tt2d",
@@ -449,6 +496,9 @@ def main() -> None:
                     enable_robust_shielding=use_tube,
                     tube_obstacle_margin=r_tuple if use_tube else 0.0,
                     tube_hitch_margin=b_tuple if use_tube else 0.0,
+                    enable_discounted_cone=(enable_discounted_cone and use_tube),
+                    cone_discount_gamma=cone_gamma,
+                    cone_min_scale=cone_min_scale,
                 )
                 planner = SafeMPDPlanner(cfg, env)
                 nmpc_backup = RobustNMPCBackup(env, T_bak=12, v_eps=0.05, max_iter=40)
