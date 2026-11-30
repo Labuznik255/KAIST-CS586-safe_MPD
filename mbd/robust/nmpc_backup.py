@@ -55,6 +55,7 @@ class RobustNMPCBackup:
         v_eps: float = 0.05,
         max_iter: int = 30,
         disc_safety_pad: float = 0.01,
+        nominal_safety_pad: float = 0.01,
         hitch_safety_pad: float = 0.01,
         cache_size: int = 128,
     ) -> None:
@@ -63,6 +64,7 @@ class RobustNMPCBackup:
         self.v_eps = float(v_eps)
         self.max_iter = int(max_iter)
         self.disc_safety_pad = float(disc_safety_pad)
+        self.nominal_safety_pad = max(0.0, float(nominal_safety_pad))
         self.hitch_safety_pad = float(hitch_safety_pad)
         self.cache_size = int(cache_size)
 
@@ -308,12 +310,19 @@ class RobustNMPCBackup:
         if require_stopped and abs(float(xs[-1, 4])) > self.v_eps + 1e-3:
             return False
         # k = 0 is the already-measured current state: verify physical safety;
-        # enforce inflated disturbance tube margins for all future steps k >= 1.
+        # enforce inflated disturbance tube margins (plus small nominal safety pad
+        # whenever x[0] itself has >= nominal_safety_pad clearance) for all future steps k >= 1.
         col0, hitch0 = self.check_state_safety_np(xs[0], 0.0, 0.0)
         if col0 or hitch0:
             return False
+        eff_nom_pad = 0.0
+        if self.nominal_safety_pad > 0.0:
+            col_pad0, _ = self.check_state_safety_np(xs[0], self.nominal_safety_pad, 0.0)
+            if not col_pad0:
+                eff_nom_pad = self.nominal_safety_pad
         for k in range(1, xs.shape[0]):
-            col, hitch = self.check_state_safety_np(xs[k], float(r_sched[k]), float(b_sched[k]))
+            r_req = max(float(r_sched[k]), eff_nom_pad)
+            col, hitch = self.check_state_safety_np(xs[k], r_req, float(b_sched[k]))
             if col or hitch:
                 return False
         return True
@@ -673,7 +682,7 @@ class RobustNMPCBackup:
         opti.set_value(P_r_tube, r_sched)
         opti.set_value(P_b_hitch, b_sched)
 
-        base_pad = 0.0 if float(np.max(r_sched)) <= 1e-6 else self.disc_safety_pad
+        base_pad = max(self.disc_safety_pad, self.nominal_safety_pad) if float(np.max(r_sched)) > 1e-6 else self.nominal_safety_pad
         for pad_extra in (0.0, 0.14):
             opti.set_value(P_disc_pad, base_pad + pad_extra)
             had_unverified_feasible = False
@@ -860,7 +869,7 @@ class RobustNMPCBackup:
         opti.set_value(P_x0, x0)
         opti.set_value(P_r_tube, r_win)
         opti.set_value(P_b_hitch, b_win)
-        opti.set_value(P_disc_pad, self.disc_safety_pad * 0.5)
+        opti.set_value(P_disc_pad, max(self.disc_safety_pad * 0.5, self.nominal_safety_pad))
         opti.set_value(P_xref, xref_win.T)
         opti.set_value(P_uref, uref_win.T)
 

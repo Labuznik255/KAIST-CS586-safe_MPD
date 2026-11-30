@@ -216,6 +216,40 @@ class InitialPoseConfig:
         }
 
 
+def _get_sweep_parking_config() -> dict[str, Any]:
+    """
+    Return the parking lot configuration for the sweep benchmark, occupying the
+    rightmost column `[8, 16]` (1-indexed) in addition to the default occupied
+    spaces so every column of the 2x8 grid except target bay `[3, 11]` is filled.
+    """
+    pc = dict(Env(width=32.0, height=32.0, case="parking").parking_config)
+    pc["occupied_spaces"] = sorted(set(pc["occupied_spaces"]) | {8, 16})
+    return pc
+
+
+def _build_sweep_parking_env_config() -> Env:
+    """
+    Build the sweep `Env(case="parking")` with all non-target stalls `[8, 16]`
+    occupied AND symmetric side barriers along the outer left/right edges of the
+    parking rows (`y in [-13.5, +1.5]`, `x = +/-15.0`) so that target bay
+    `[3, 11]` is the unique open parking slot while the entire upper driving
+    aisle (`y > +1.5`) remains completely unobstructed.
+    """
+    env_config = Env(
+        width=32.0,
+        height=32.0,
+        case="parking",
+        parking_config=_get_sweep_parking_config(),
+    )
+    # Close the 2.75 m outer strips left of col 1 (x = -12.25) and right of col 8 (x = +12.25)
+    # from the bottom wall (y = -13.5) up to the top of the parked-car row (y = +1.5).
+    env_config.obs_rectangles = list(env_config.obs_rectangles) + [
+        [-15.0, -6.0, 1.0, 15.0, 0.0],
+        [15.0, -6.0, 1.0, 15.0, 0.0],
+    ]
+    return env_config
+
+
 def get_parking_backing_goal(env_config: Env) -> tuple[float, float, float, float]:
     """
     Compute a verified collision-free backing-in goal pose `(x, y, theta1, theta2)`
@@ -265,7 +299,7 @@ def sample_parking_initial_poses(
         raise ValueError(f"Unsupported pose_mode={pose_mode!r}; expected 'stat_mbd' or 'backing'.")
 
     rng = np.random.default_rng(int(pose_seed))
-    env_config = Env(width=32.0, height=32.0, case="parking")
+    env_config = _build_sweep_parking_env_config()
     temp_env = mbd.envs.get_env(
         "acc_tt2d",
         case="parking",
@@ -283,16 +317,16 @@ def sample_parking_initial_poses(
     while len(poses) < num_poses and attempts < max_attempts:
         attempts += 1
         if pose_mode == "backing":
-            dy = float(rng.uniform(2.5, 6.5))
+            dy = float(rng.uniform(3.8, 6.0))
             if float(rng.random()) < 0.5:
                 # Right side of target bay, facing right -> reverse left into bay
-                dx = float(rng.uniform(7.5, 13.5))
-                theta1 = float(rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+                dx = float(rng.uniform(8.5, 13.5))
+                theta1 = float(rng.uniform(-np.pi / 12.0, np.pi / 12.0))
             else:
                 # Left side of target bay, facing left -> reverse right into bay
-                dx = float(rng.uniform(-11.5, -7.5))
-                theta1 = float(rng.uniform(np.pi - np.pi / 10.0, np.pi + np.pi / 10.0))
-            theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+                dx = float(rng.uniform(-11.5, -8.5))
+                theta1 = float(rng.uniform(np.pi - np.pi / 12.0, np.pi + np.pi / 12.0))
+            theta2 = float(theta1 + rng.uniform(-np.pi / 12.0, np.pi / 12.0))
         else:
             dx = float(rng.uniform(-12.0, 12.0))
             dy = float(rng.uniform(2.0, 7.0))
@@ -370,7 +404,7 @@ def build_scaled_benchmark_env(
     p = scaled_perturbation_params(level, scale)
 
     if env_mode == "parking":
-        env_config = Env(width=32.0, height=32.0, case="parking")
+        env_config = _build_sweep_parking_env_config()
         env = mbd.envs.get_env(
             "acc_tt2d",
             case="parking",
@@ -1272,6 +1306,12 @@ def main() -> None:
         default=0.75,
         help="Goal heading tolerance [rad] for goal_reached evaluation (default: 0.75)",
     )
+    parser.add_argument(
+        "--v-tol",
+        type=float,
+        default=0.75,
+        help="Goal terminal speed tolerance [m/s] for goal_reached evaluation (default: 0.75)",
+    )
     parser.add_argument("--num-seeds", type=int, default=5, help="Number of seeds (and initial poses) per (level, scale)")
     parser.add_argument(
         "--seed-list",
@@ -1706,6 +1746,7 @@ def main() -> None:
                         use_delay_compensation=use_nmpc,
                         pos_tol=args.pos_tol,
                         ang_tol=args.ang_tol,
+                        v_tol=args.v_tol,
                         episode_seed=ep_seed,
                         initial_plan=init_p,
                         save_dir=ep_save_dir,
@@ -1851,6 +1892,7 @@ def main() -> None:
             "pose_seed": int(pose_seed),
             "pos_tol": float(args.pos_tol),
             "ang_tol": float(args.ang_tol),
+            "v_tol": float(args.v_tol),
             "initial_poses": [p.to_dict() for p in initial_poses if p is not None],
             "levels": levels,
             "scales": scales,

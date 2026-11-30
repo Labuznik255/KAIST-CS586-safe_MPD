@@ -201,13 +201,14 @@ def _prepare_online_tubes(
     r_eval[0] = 0.0
     b_eval[0] = 0.0
 
+    geom_pad_l2 = 0.0
     if pert_level > 0 and r_eval.size > 1:
         if pert_level == 2:
             # Cover time-invariant perturbed geometry (l1_perturbed, l2_perturbed, lh_perturbed)
-            p_std = float(getattr(env, "param_uncertainty_std", 0.10))
-            geom_pad = max(0.12, 1.2 * p_std)
-            r_eval[1:] = np.maximum(r_eval[1:], geom_pad)
-            b_eval[1:] = np.maximum(b_eval[1:], 0.05)
+            p_std = max(0.0, float(getattr(env, "param_uncertainty_std", 0.10)))
+            geom_pad_l2 = min(0.20, 1.5 * p_std)
+            r_eval[1:] = np.maximum(r_eval[1:], geom_pad_l2)
+            b_eval[1:] = np.maximum(b_eval[1:], min(0.05, 0.5 * p_std))
         elif pert_level == 3:
             # Small safety floor for heavy-tailed 1-step process noise even at low speeds
             r_eval[1:] = np.maximum(r_eval[1:], 0.08)
@@ -237,6 +238,9 @@ def _prepare_online_tubes(
         weights = np.maximum(min_sc, np.power(gamma, ks))
         r_eval[1:] = r_eval[1:] * weights
         b_eval[1:] = b_eval[1:] * weights
+        # Preserve non-decaying Level 2 static link-length floor across all future steps
+        if pert_level == 2 and geom_pad_l2 > 0.0:
+            r_eval[1:] = np.maximum(r_eval[1:], geom_pad_l2)
 
     return r_eval, b_eval
 

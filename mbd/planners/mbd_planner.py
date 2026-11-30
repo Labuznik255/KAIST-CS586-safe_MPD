@@ -360,6 +360,7 @@ def run_diffusion(args=None, env=None, x_init=None):
         round(float(getattr(env, "cone_discount_gamma", 0.92)), 6),
         round(float(getattr(env, "cone_min_scale", 0.0)), 6),
         round(float(getattr(env, "terminal_heading_weight", 0.0)), 6),
+        round(float(getattr(env, "_r_geom_floor", 0.0)), 6),
         round(float(getattr(env, "_r_margin_step0", 0.0)), 6),
         round(float(getattr(env, "_b_margin_step0", 0.0)), 6),
         r_roll_sig,

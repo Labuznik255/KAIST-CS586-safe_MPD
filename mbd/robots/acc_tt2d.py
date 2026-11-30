@@ -373,7 +373,11 @@ class AccTractorTrailer2d(TractorTrailer2d):
         else:
             q_proposed = data
             cone_discount = jnp.float32(1.0)
-        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        obs_m = (
+            jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_step0)
+            if self.enable_robust_shielding
+            else 0.0
+        )
         hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         # Check collision and hitch violations on q_proposed (for penalty computation)
         obstacle_collision = self.check_obstacle_collision(
@@ -391,7 +395,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
         else:
             q_cand = data
             cone_discount = jnp.float32(1.0)
-        r_ilqr = cone_discount * self._r_margin_ilqr
+        r_ilqr = jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_ilqr)
         b_ilqr = cone_discount * self._b_margin_ilqr
         params = ILQRBackupParams(
             dt=self._ilqr_dt,
@@ -475,7 +479,7 @@ class AccTractorTrailer2d(TractorTrailer2d):
         
         # Step 4: Return q_new if safe, otherwise apply backup control for this step
         # Backup control aims to decelerate towards zero velocity and zero steering rate
-        decel_sign = jnp.where(v_cur > self._v_threshold, -1.0, jnp.where(v_new < -self._v_threshold, 1.0, 0.0))
+        decel_sign = jnp.where(v_cur > self._v_threshold, -1.0, jnp.where(v_cur < -self._v_threshold, 1.0, 0.0))
         a_backup = jnp.clip(jnp.abs(v_cur/self.dt), 0, self.a_max)
         u_backup_scaled = jnp.array([decel_sign * a_backup, 0.0])
         q_backup = euler(self.tractor_trailer_dynamics, q, u_backup_scaled, self.dt)
@@ -494,7 +498,11 @@ class AccTractorTrailer2d(TractorTrailer2d):
         else:
             q_new, v_new = data
             cone_discount = jnp.float32(1.0)
-        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        obs_m = (
+            jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_step0)
+            if self.enable_robust_shielding
+            else 0.0
+        )
         hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         obstacle_collision = self.check_obstacle_collision(
             q_new[:4], self.obs_circles, self.obs_rectangles, False, obs_m
@@ -570,7 +578,11 @@ class AccTractorTrailer2d(TractorTrailer2d):
         else:
             q_new, v_new = data
             cone_discount = jnp.float32(1.0)
-        obs_m0 = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        obs_m0 = (
+            jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_step0)
+            if self.enable_robust_shielding
+            else 0.0
+        )
         hitch_m0 = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         
         # Check safety of q_new first
@@ -581,22 +593,19 @@ class AccTractorTrailer2d(TractorTrailer2d):
         
         if self.enable_robust_shielding:
             scan_margins = (
-                cone_discount * self._r_margin_rollout,
+                jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_rollout),
                 cone_discount * self._b_margin_rollout,
             )
-            init_carry_rob = (q_new, False, obstacle_collision_new, hitch_violation_new)
-            (q_final, _, obstacle_collision_any, hitch_violation_any), _ = jax.lax.scan(
-                self._rollout_step_robust, init_carry_rob, scan_margins
-            )
         else:
-            # Determine deceleration direction from q_new (preserve exact legacy behavior when opt-out)
-            decel_sign = jnp.where(v_new > self._v_threshold, -1.0, jnp.where(v_new < -self._v_threshold, 1.0, 0.0))
-            a_backup = jnp.clip(jnp.abs(v_new/self.dt), 0, self.a_max)
-            u_stop = jnp.array([decel_sign * a_backup, 0.0])
-            init_carry = (q_new, False, obstacle_collision_new, hitch_violation_new, u_stop)
-            (q_final, _, obstacle_collision_any, hitch_violation_any, _), _ = jax.lax.scan(
-                self._rollout_step, init_carry, None, length=self._max_rollout_steps
-            )
+            # Nominal unshielded baseline: exact-dt deadbeat braking rollout with ZERO
+            # safety margins (avoids the coarse _rollout_dt=1.0s Euler velocity-reversal bug
+            # while keeping baseline strictly uninflated with r_tube=0, b_hitch=0).
+            zeros = jnp.zeros(self._robust_max_rollout_steps, dtype=jnp.float32)
+            scan_margins = (zeros, zeros)
+        init_carry_rob = (q_new, False, obstacle_collision_new, hitch_violation_new)
+        (q_final, _, obstacle_collision_any, hitch_violation_any), _ = jax.lax.scan(
+            self._rollout_step_robust, init_carry_rob, scan_margins
+        )
         
         return obstacle_collision_any, hitch_violation_any
 

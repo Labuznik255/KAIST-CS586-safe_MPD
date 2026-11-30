@@ -497,6 +497,18 @@ class TractorTrailer2d:
         self._r_margin_step0 = self._compute_step0_margin(
             self.tube_obstacle_margin_raw, self.enable_robust_shielding
         )
+        # Non-decaying geometric floor for Level 2 time-invariant link-length uncertainty
+        # (unlike dynamic noise, perturbed l1/l2/lh does not shrink along the lookahead horizon)
+        if (
+            self.enable_robust_shielding
+            and int(getattr(self, "perturbation_level", 0)) == 2
+            and float(np.max(self.tube_obstacle_margin_raw)) > 0.0
+        ):
+            p_std = max(0.0, float(getattr(self, "param_uncertainty_std", 0.0)))
+            raw_max_r = float(np.max(self.tube_obstacle_margin_raw))
+            self._r_geom_floor = float(min(raw_max_r, 0.20, 1.5 * p_std))
+        else:
+            self._r_geom_floor = 0.0
         b_step0 = self._compute_step0_margin(
             self.tube_hitch_margin_raw, self.enable_robust_shielding
         )
@@ -838,7 +850,11 @@ class TractorTrailer2d:
         else:
             q_proposed = data
             cone_discount = jnp.float32(1.0)
-        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        obs_m = (
+            jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_step0)
+            if self.enable_robust_shielding
+            else 0.0
+        )
         hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         # Check collision and hitch violations on q_proposed (for penalty computation)
         obstacle_collision = self.check_obstacle_collision(
@@ -855,7 +871,11 @@ class TractorTrailer2d:
         This extracts the existing safety logic into a reusable function.
         Returns both final state and collision/violation flags to avoid recomputation.
         """
-        obs_m = cone_discount * self._r_margin_step0 if self.enable_robust_shielding else 0.0
+        obs_m = (
+            jnp.maximum(jnp.float32(self._r_geom_floor), cone_discount * self._r_margin_step0)
+            if self.enable_robust_shielding
+            else 0.0
+        )
         hitch_m = cone_discount * self._b_margin_step0 if self.enable_robust_shielding else 0.0
         # Check obstacle collision and hitch angle violation separately
         obstacle_collision = self.check_obstacle_collision(

@@ -11,12 +11,12 @@ By default (`--env-mode parking`), the sweep runs on the **parking lot backing-i
 
 ## Default Scenario & Multi-Pose Initialization
 - **Parking Environment (`--env-mode parking`, default)**:
-  - Uses `Env(width=32.0, height=32.0, case="parking")` with 12 occupied parking stalls (circular obstacles) and top/bottom parking lot walls (`y = +15 m`, `y = -14 m`).
+  - Uses `Env(width=32.0, height=32.0, case="parking")` with all non-target stalls occupied (including rightmost column `[8, 16]` plus symmetric outer parking-row side barriers at `x = +/-15 m, y in [-13.5, +1.5]` via `_build_sweep_parking_env_config()`) so target bay `[3, 11]` is the unique open parking slot while the upper aisle (`y > +1.5`) remains unobstructed, plus top/bottom walls (`y = +15 m`, `y = -14 m`).
   - **Backing-in maneuver**: `motion_preference=-1` and goal pose centered inside target bay `[3, 11]` at `(-5.25, -3.5, +pi/2, +pi/2)` (`get_parking_backing_goal`), which leaves ~1.25 m clearance from both side obstacles and the bottom wall.
 - **Varied Initial Poses (`sample_parking_initial_poses`)**:
   - Supports two modes via `--pose-mode`:
     - `stat_mbd` (default): Unfiltered `tests/stat_mbd.py` distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1 ~ U(-pi/10, pi/10)` or `U(pi - pi/10, pi + pi/10)`, `theta2 = theta1 + U(-pi/10, pi/10)`).
-    - `backing`: Realistic backing-in setups on either side of target bay `[3, 11]` where the tractor faces away from the slot (`(tractor_x - target_x) * cos(theta1) > 0.5` and `(trailer_x - target_x) * cos(theta1) >= -0.5`), so reversing naturally guides the trailer into the bay rather than favoring nose-first entry.
+    - `backing`: Realistic backing-in setups (`dy ~ U(3.8, 6.0)`, `|dx| >= 8.5`, `theta1` within $\pm 15^\circ$ of `0` on the right or `pi` on the left, `theta2 = theta1 + U(-pi/12, pi/12)`) where the tractor faces away from `[3, 11]` so reversing naturally directs the trailer into the target slot.
   - Rejects candidates with obstacle collisions, hitch-angle violations, out-of-bounds states, or initial clearance `< 0.25 m`.
   - Each pose index `s_idx` is strictly paired across all `(level, alpha, variant)` evaluations for fair variance-reduced comparison.
   - Pass `--fixed-init` for a single fixed parking pose (`dx=8.0, dy=5.0, theta1=0, theta2=0`) or `--env-mode navigation` for the legacy custom navigation map.
@@ -73,7 +73,7 @@ $$d(k) = \max\left(d_{\min},\; \gamma^k\right), \quad \gamma \in (0, 1]\; (\text
 - `--terminal-heading-weight` (default `0.0`): Opt-in heading alignment weight in `get_terminal_reward` (e.g., `0.8` to suppress nose-first entry)
 - `--pose-seed` (default `42`, or random when `--random-seeds` is passed): RNG seed for sampling varied parking initial poses
 - `--fixed-init`: Disable multi-pose sampling and evaluate a single fixed initial pose
-- `--pos-tol` (default `2.0`), `--ang-tol` (default `0.75`): Goal-reached tolerances passed to `run_rmps_episode`
+- `--pos-tol` (default `2.0`), `--ang-tol` (default `0.75`), `--v-tol` (default `0.75`): Goal-reached tolerances passed to `run_rmps_episode`
 - `--scales` (default `0.0 0.2 0.4 0.6 0.8 1.0`)
 - `--levels` (default `1 2 3`)
 - `--variants` (default `baseline rmps_replan`)
