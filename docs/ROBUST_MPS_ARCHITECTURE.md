@@ -153,6 +153,7 @@ The evaluation scripts ([tests/test_robust_rmps.py](tests/test_robust_rmps.md) a
 | Variant | Tube-Tightened Diffusion (`enable_robust_shielding`) | Closed-Loop TV-LQR Tracking | Online NMPC Recoverability Shield | Stopped-State Safe-MPD Replanning |
 | :--- | :---: | :---: | :---: | :---: |
 | **`baseline`** | No (exact-`dt` deadbeat braking, 0 margins) | No (open-loop) | No | No |
+| **`baseline_tvlqr`** | No (exact-`dt` deadbeat braking, 0 margins) | Yes (TV-LQR on baseline plan) | No | No |
 | **`tube_only`** | Yes (`r_tube`, `b_hitch`, `dt=0.25 s` rollout) | No (open-loop) | No | No |
 | **`rmps_no_replan`** | Yes | Yes | Yes (commits to safe stop in $G_e$) | No |
 | **`rmps_replan`** | Yes | Yes | Yes | Yes |

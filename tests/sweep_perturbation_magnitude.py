@@ -117,6 +117,13 @@ VARIANT_STYLE: dict[str, dict[str, Any]] = {
         "linestyle": "-",
         "zorder": 3,
     },
+    "baseline_tvlqr": {
+        "label": "Baseline + TV-LQR",
+        "color": "#CC79A7",
+        "marker": "v",
+        "linestyle": "-",
+        "zorder": 4,
+    },
     "tube_only": {
         "label": "Tube-Only MPD",
         "color": "#E69F00",
@@ -276,27 +283,39 @@ def sample_parking_initial_poses(
     dt: float = 0.25,
     H: int = 50,
     min_clearance: float = 0.25,
-    max_attempts: int = 5000,
-    pose_mode: str = "stat_mbd",
+    max_attempts: int | None = None,
+    pose_mode: str = "free",
 ) -> list[InitialPoseConfig]:
     """
     Sample `num_poses` valid, collision-free, jackknife-free initial poses in the
     parking lot aisle.
 
     Modes:
-      - `pose_mode="stat_mbd"` (default): Unfiltered `tests/stat_mbd.py::sample_initial_conditions`
-        distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1` near `0` or `pi` with 50/50 split,
-        `theta2 = theta1 + U(-pi/10, pi/10)`).
-      - `pose_mode="backing"`: Realistic backing-in setups on the right or left of target bay
-        `[3, 11]` where the tractor faces away from the bay (`(tractor_x - target_x) * cos(theta1) > 0.5`
-        and `(trailer_x - target_x) * cos(theta1) >= -0.5`) so reversing naturally directs the
-        trailer into the target slot instead of encouraging nose-first entry.
+      - `pose_mode="free"` (default): Uniform sampling over the entire free upper
+        parking-lot driving aisle (`px ~ U(-14.0, 14.0)`, `py ~ U(2.8, 13.5)`),
+        50/50 horizontal aisle directions (`0 +/- 30 deg` or `180 +/- 30 deg`),
+        `theta2 = theta1 + U(-18 deg, 18 deg)`, validating that ALL tractor and
+        trailer body corners lie strictly inside the parking lot bounds.
+      - `pose_mode="free_360"`: Uniform sampling over the entire free upper
+        parking lot (`px ~ U(-14.0, 14.0)`, `py ~ U(2.8, 13.5)`) with full 360-deg
+        uniform heading `theta1 ~ U(-pi, pi)` and full-rig boundary validation.
+      - `pose_mode="backing"`: Uniform sampling across the full left and right
+        free upper parking-lot aisle (`px ~ U(-14.0, 14.0)`, `py ~ U(2.8, 13.5)`)
+        with realistic backing-in orientation facing away from target bay `[3, 11]`
+        (`(tractor_x - target_x) * cos(theta1) > 0.5` and
+        `(trailer_x - target_x) * cos(theta1) >= -0.5`) and full-rig boundary checks.
+      - `pose_mode="stat_mbd"`: Legacy `tests/stat_mbd.py::sample_initial_conditions`
+        distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1` near `0` or `pi`).
 
     Each candidate is validated against obstacle collisions, hitch-angle bounds,
     workspace bounds, and a minimum obstacle clearance floor (`min_clearance`).
     """
-    if pose_mode not in ("stat_mbd", "backing"):
-        raise ValueError(f"Unsupported pose_mode={pose_mode!r}; expected 'stat_mbd' or 'backing'.")
+    valid_modes = ("free", "free_360", "backing", "stat_mbd")
+    if pose_mode not in valid_modes:
+        raise ValueError(f"Unsupported pose_mode={pose_mode!r}; expected one of {valid_modes}.")
+
+    if max_attempts is None:
+        max_attempts = max(5000, 100 * int(num_poses))
 
     rng = np.random.default_rng(int(pose_seed))
     env_config = _build_sweep_parking_env_config()
@@ -311,22 +330,46 @@ def sample_parking_initial_poses(
     obs_c_np = np.asarray(temp_env.obs_circles, dtype=np.float64)
     obs_r_np = np.asarray(temp_env.obs_rectangles, dtype=np.float64)
     target_x, _, _, _ = get_parking_backing_goal(env_config)
+    pc = env_config.parking_config
+    target_centers = sorted(
+        (env_config.get_parking_space_center(s) for s in pc.get("target_spaces", [3, 11])),
+        key=lambda p: p[1],
+    )
+    entrance_y = float(target_centers[-1][1] + pc["space_length"] / 2.0)
 
     poses: list[InitialPoseConfig] = []
     attempts = 0
     while len(poses) < num_poses and attempts < max_attempts:
         attempts += 1
-        if pose_mode == "backing":
-            dy = float(rng.uniform(3.8, 6.0))
+        if pose_mode == "free":
+            px = float(rng.uniform(-14.0, 14.0))
+            py = float(rng.uniform(2.8, 13.5))
             if float(rng.random()) < 0.5:
+                theta1 = float(rng.uniform(-np.pi / 6.0, np.pi / 6.0))
+            else:
+                theta1 = float(rng.uniform(np.pi - np.pi / 6.0, np.pi + np.pi / 6.0))
+            theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+            dx = px - target_x + float(temp_env.l1) * float(np.cos(theta1))
+            dy = py - entrance_y
+        elif pose_mode == "free_360":
+            px = float(rng.uniform(-14.0, 14.0))
+            py = float(rng.uniform(2.8, 13.5))
+            theta1 = float(rng.uniform(-np.pi, np.pi))
+            theta2 = float(theta1 + rng.uniform(-np.pi / 10.0, np.pi / 10.0))
+            dx = px - target_x + float(temp_env.l1) * float(np.cos(theta1))
+            dy = py - entrance_y
+        elif pose_mode == "backing":
+            px = float(rng.uniform(-14.0, 14.0))
+            py = float(rng.uniform(2.8, 13.5))
+            if px >= target_x:
                 # Right side of target bay, facing right -> reverse left into bay
-                dx = float(rng.uniform(8.5, 13.5))
-                theta1 = float(rng.uniform(-np.pi / 12.0, np.pi / 12.0))
+                theta1 = float(rng.uniform(-np.pi / 9.0, np.pi / 9.0))
             else:
                 # Left side of target bay, facing left -> reverse right into bay
-                dx = float(rng.uniform(-11.5, -8.5))
-                theta1 = float(rng.uniform(np.pi - np.pi / 12.0, np.pi + np.pi / 12.0))
+                theta1 = float(rng.uniform(np.pi - np.pi / 9.0, np.pi + np.pi / 9.0))
             theta2 = float(theta1 + rng.uniform(-np.pi / 12.0, np.pi / 12.0))
+            dx = px - target_x + float(temp_env.l1) * float(np.cos(theta1))
+            dy = py - entrance_y
         else:
             dx = float(rng.uniform(-12.0, 12.0))
             dy = float(rng.uniform(2.0, 7.0))
@@ -341,9 +384,23 @@ def sample_parking_initial_poses(
         x0_4d = x0_jnp[:4]
         x0_np = np.asarray(x0_jnp, dtype=np.float64)
 
-        # Ensure vehicle starts inside the parking lot aisle and clear of obstacles & jackknifing
-        if not (-15.5 <= float(x0_np[0]) <= 15.5 and -13.0 <= float(x0_np[1]) <= 14.0):
-            continue
+        # Ensure entire tractor-trailer rig starts inside the parking lot bounds
+        if pose_mode in ("free", "free_360", "backing"):
+            rects = temp_env.get_tractor_trailer_rectangles(x0_4d)
+            corners = np.vstack(
+                [np.asarray(rects["tractor_corners"], dtype=np.float64), np.asarray(rects["trailer_corners"], dtype=np.float64)]
+            )
+            if not (
+                np.all(corners[:, 0] >= -15.5)
+                and np.all(corners[:, 0] <= 15.5)
+                and np.all(corners[:, 1] >= -13.0)
+                and np.all(corners[:, 1] <= 14.2)
+            ):
+                continue
+        else:
+            if not (-15.5 <= float(x0_np[0]) <= 15.5 and -13.0 <= float(x0_np[1]) <= 14.0):
+                continue
+
         if pose_mode == "backing":
             tr_np = np.asarray(temp_env.get_trailer_position(x0_4d), dtype=np.float64)
             c1 = float(np.cos(theta1))
@@ -1276,9 +1333,9 @@ def main() -> None:
     parser.add_argument(
         "--pose-mode",
         type=str,
-        choices=["stat_mbd", "backing"],
-        default="stat_mbd",
-        help="Parking initial pose sampling mode: 'stat_mbd' (legacy unfiltered) or 'backing' (realistic backing-in orientations)",
+        choices=["free", "free_360", "backing", "stat_mbd"],
+        default="free",
+        help="Parking initial pose sampling mode: 'free' (uniform full free aisle, default), 'free_360' (uniform full aisle + 360 deg), 'backing' (wide full-aisle backing orientations), or 'stat_mbd' (legacy)",
     )
     parser.add_argument(
         "--terminal-heading-weight",
@@ -1418,8 +1475,8 @@ def main() -> None:
     levels = list(dict.fromkeys(int(lv) for lv in args.levels))
     scales = sorted(dict.fromkeys(float(sc) for sc in args.scales))
     variants = list(dict.fromkeys(args.variants))
-    need_baseline = "baseline" in variants
-    need_tube = any(v != "baseline" for v in variants)
+    need_baseline = any(v in ("baseline", "baseline_tvlqr") for v in variants)
+    need_tube = any(v not in ("baseline", "baseline_tvlqr") for v in variants)
 
     entropy_rng = np.random.default_rng() if args.random_seeds else None
     if args.seed_list is not None:
@@ -1675,9 +1732,10 @@ def main() -> None:
                             robust_zero_plans[s_idx] = plan_t
 
             for variant in variants:
-                use_tube = variant != "baseline"
+                use_tube = variant not in ("baseline", "baseline_tvlqr")
                 use_nmpc = variant in ("rmps_no_replan", "rmps_replan")
                 use_replan = variant == "rmps_replan"
+                use_tvlqr = variant in ("baseline_tvlqr", "rmps_no_replan", "rmps_replan")
 
                 r_arg = r_tube_arr if use_tube else 0.0
                 b_arg = b_hitch_arr if use_tube else 0.0
@@ -1760,6 +1818,7 @@ def main() -> None:
                         max_replans=args.max_replans,
                         enable_replanning=use_replan,
                         enable_nmpc_shield=use_nmpc,
+                        enable_tvlqr_tracking=use_tvlqr,
                         use_delay_compensation=use_nmpc,
                         pos_tol=args.pos_tol,
                         ang_tol=args.ang_tol,

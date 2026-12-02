@@ -3,7 +3,7 @@
 **Source file:** [tests/sweep_perturbation_magnitude.py](../../tests/sweep_perturbation_magnitude.py)
 
 ## Overview
-Standalone perturbation-magnitude sweep evaluator and publication-quality plotting suite comparing `baseline` (unshielded Safe-MPD) vs. `rmps_replan` (Tube-Safe MPD + closed-loop TV-LQR tracking + online NMPC shield + replanning) — and optionally `tube_only` and `rmps_no_replan` — across dimensionless perturbation scale factors $\alpha$ on `AccTractorTrailer2d` for Perturbation Levels 1, 2, and 3.
+Standalone perturbation-magnitude sweep evaluator and publication-quality plotting suite comparing `baseline` (open-loop unshielded Safe-MPD), `baseline_tvlqr` (unshielded Safe-MPD trajectory tracked with closed-loop TV-LQR, no tubes or NMPC shield), `tube_only` (open-loop tube-tightened Safe-MPD), `rmps_no_replan`, and `rmps_replan` (Tube-Safe MPD + closed-loop TV-LQR tracking + online NMPC shield + replanning) across dimensionless perturbation scale factors $\alpha$ on `AccTractorTrailer2d` for Perturbation Levels 1, 2, and 3.
 
 By default (`--env-mode parking`), the sweep runs on the **parking lot backing-into-a-parking-space environment** (`Env(case="parking")` in [mbd/envs/env.py](../../mbd/envs/env.py)) from **varied collision-free & jackknife-free initial poses** sampled per seed using the same distribution as [tests/stat_mbd.py](../../tests/stat_mbd.py).
 
@@ -14,9 +14,11 @@ By default (`--env-mode parking`), the sweep runs on the **parking lot backing-i
   - Uses `Env(width=32.0, height=32.0, case="parking")` with all non-target stalls occupied (including rightmost column `[8, 16]` plus symmetric outer parking-row side barriers at `x = +/-15 m, y in [-13.5, +1.5]` via `_build_sweep_parking_env_config()`) so target bay `[3, 11]` is the unique open parking slot while the upper aisle (`y > +1.5`) remains unobstructed, plus top/bottom walls (`y = +15 m`, `y = -14 m`).
   - **Backing-in maneuver**: `motion_preference=-1` and goal pose centered inside target bay `[3, 11]` at `(-5.25, -3.5, +pi/2, +pi/2)` (`get_parking_backing_goal`), which leaves ~1.25 m clearance from both side obstacles and the bottom wall.
 - **Varied Initial Poses (`sample_parking_initial_poses`)**:
-  - Supports two modes via `--pose-mode`:
-    - `stat_mbd` (default): Unfiltered `tests/stat_mbd.py` distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`, `theta1 ~ U(-pi/10, pi/10)` or `U(pi - pi/10, pi + pi/10)`, `theta2 = theta1 + U(-pi/10, pi/10)`).
-    - `backing`: Realistic backing-in setups (`dy ~ U(3.8, 6.0)`, `|dx| >= 8.5`, `theta1` within $\pm 15^\circ$ of `0` on the right or `pi` on the left, `theta2 = theta1 + U(-pi/12, pi/12)`) where the tractor faces away from `[3, 11]` so reversing naturally directs the trailer into the target slot.
+  - Supports four modes via `--pose-mode`:
+    - `free` (default): Uniform sampling over the **entire** free upper parking-lot driving aisle (`px ~ U(-14.0, 14.0)`, `py ~ U(2.8, 13.5)`), 50/50 horizontal aisle directions (`0 +/- 30 deg` or `180 +/- 30 deg`), `theta2 = theta1 + U(-18 deg, 18 deg)`, verifying all tractor & trailer corners lie strictly inside the lot.
+    - `free_360`: Uniform sampling over the entire free upper parking lot with full 360° uniform heading (`theta1 ~ U(-pi, pi)`) and full-rig boundary checks.
+    - `backing`: Broadened uniform sampling across the entire free left/right upper aisle (`px ~ U(-14.0, 14.0)`, `py ~ U(2.8, 13.5)`), oriented away from target bay `[3, 11]` (`±20 deg`) so reversing naturally directs the trailer into the target slot.
+    - `stat_mbd`: Legacy unfiltered `tests/stat_mbd.py` distribution (`dx ~ U(-12, 12)`, `dy ~ U(2, 7)`).
   - Rejects candidates with obstacle collisions, hitch-angle violations, out-of-bounds states, or initial clearance `< 0.25 m`.
   - Each pose index `s_idx` is strictly paired across all `(level, alpha, variant)` evaluations for fair variance-reduced comparison.
   - Pass `--fixed-init` for a single fixed parking pose (`dx=8.0, dy=5.0, theta1=0, theta2=0`) or `--env-mode navigation` for the legacy custom navigation map.
@@ -69,7 +71,7 @@ $$d(k) = \max\left(d_{\min},\; \gamma^k\right), \quad \gamma \in (0, 1]\; (\text
 
 ## CLI Options (`main()`)
 - `--env-mode {parking,navigation}` (default `parking`)
-- `--pose-mode {stat_mbd,backing}` (default `stat_mbd`): Unfiltered `stat_mbd.py` pose distribution vs. realistic backing-in initial orientations
+- `--pose-mode {free,free_360,backing,stat_mbd}` (default `free`): Uniform full free parking-lot aisle (`free`), uniform full aisle + 360° heading (`free_360`), broadened full-aisle backing-in (`backing`), or legacy `stat_mbd.py` (`stat_mbd`)
 - `--terminal-heading-weight` (default `0.0`): Opt-in heading alignment weight in `get_terminal_reward` (e.g., `0.8` to suppress nose-first entry)
 - `--terminal-velocity-weight` (default `0.15`): Proximity-gated terminal speed damping weight in `AccTractorTrailer2d.get_terminal_reward` (`0.0` disables)
 - `--pose-seed` (default `42`, or random when `--random-seeds` is passed): RNG seed for sampling varied parking initial poses

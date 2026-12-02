@@ -49,7 +49,7 @@ from mbd.robust import (  # noqa: E402
 )
 
 
-VARIANTS = ("baseline", "tube_only", "rmps_no_replan", "rmps_replan")
+VARIANTS = ("baseline", "baseline_tvlqr", "tube_only", "rmps_no_replan", "rmps_replan")
 
 
 def build_benchmark_env(
@@ -266,6 +266,7 @@ def plot_benchmark_summary(
     ]
     colors = {
         "baseline": "#d62728",
+        "baseline_tvlqr": "#9467bd",
         "tube_only": "#ff7f0e",
         "rmps_no_replan": "#1f77b4",
         "rmps_replan": "#2ca02c",
@@ -367,8 +368,8 @@ def main() -> None:
     cone_min_scale = float(args.cone_min_scale)
 
     selected_variants = tuple(dict.fromkeys(args.variants))
-    need_baseline = "baseline" in selected_variants
-    need_tube = any(v != "baseline" for v in selected_variants)
+    need_baseline = any(v in ("baseline", "baseline_tvlqr") for v in selected_variants)
+    need_tube = any(v not in ("baseline", "baseline_tvlqr") for v in selected_variants)
     plan_seeds = list(args.seed_list) if args.seed_list is not None else [42 + i for i in range(args.seeds)]
     n_seeds = len(plan_seeds)
 
@@ -456,9 +457,10 @@ def main() -> None:
                 tube_plans[(lv, s_idx)] = SafeMPDPlanner(cfg_t, env_t).plan(np.asarray(env_t.x0), np.asarray(env_t.xg))
 
         for variant in selected_variants:
-            use_tube = variant != "baseline"
+            use_tube = variant not in ("baseline", "baseline_tvlqr")
             use_nmpc = variant in ("rmps_no_replan", "rmps_replan")
             use_replan = variant == "rmps_replan"
+            use_tvlqr = variant in ("baseline_tvlqr", "rmps_no_replan", "rmps_replan")
 
             r_arg = r_tube_arr if use_tube else 0.0
             b_arg = b_hitch_arr if use_tube else 0.0
@@ -521,6 +523,7 @@ def main() -> None:
                     max_replans=args.max_replans,
                     enable_replanning=use_replan,
                     enable_nmpc_shield=use_nmpc,
+                    enable_tvlqr_tracking=use_tvlqr,
                     use_delay_compensation=use_nmpc,
                     episode_seed=seed,
                     initial_plan=init_p,

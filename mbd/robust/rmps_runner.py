@@ -326,6 +326,7 @@ def run_rmps_episode(
     enable_replanning: bool = True,
     enable_nmpc_shield: bool = True,
     enable_tube_tracking: bool = True,
+    enable_tvlqr_tracking: bool | None = None,
     use_delay_compensation: bool = True,
     replan_cooldown_steps: int = 8,
     pos_tol: float = 1.5,
@@ -389,7 +390,12 @@ def run_rmps_episode(
 
     nominal_plans: list[np.ndarray] = [x_plan.copy()]
     initial_u_plan = u_plan.copy()
-    K_plan = _compute_tvlqr_gains_np(env, x_plan, u_plan) if (enable_nmpc_shield and enable_tube_tracking) else None
+    use_tvlqr = (
+        bool(enable_tvlqr_tracking)
+        if enable_tvlqr_tracking is not None
+        else bool(enable_nmpc_shield and enable_tube_tracking)
+    )
+    K_plan = _compute_tvlqr_gains_np(env, x_plan, u_plan) if use_tvlqr else None
     plan_step = 0
     replan_count = 0
     replan_steps: list[int] = []
@@ -573,7 +579,14 @@ def run_rmps_episode(
         nonlocal plan_step, active_backup
         if not enable_nmpc_shield:
             if plan_step < len(u_plan):
-                u_out = np.clip(u_plan[plan_step], -1.0, 1.0)
+                u_raw = np.clip(u_plan[plan_step], -1.0, 1.0)
+                u_out = u_raw
+                if K_plan is not None and plan_step < len(K_plan):
+                    err = x_eval - x_plan[plan_step]
+                    err[2] = float(_wrap_angle_np(err[2]))
+                    err[3] = float(_wrap_angle_np(err[3]))
+                    if float(np.linalg.norm(err[:2])) <= 2.5 and max(abs(err[2]), abs(err[3])) <= 0.8:
+                        u_out = np.clip(u_raw + K_plan[plan_step] @ err, -1.0, 1.0)
                 plan_step += 1
                 return u_out, False
             return nmpc_backup.stabilizing_brake_policy(x_eval), False
