@@ -111,12 +111,15 @@ class SafeMPDPlanner:
             save_denoising_animation=False,
         )
 
-        # Pass `x_init` dynamically to `run_diffusion` so replanning from a new state
-        # avoids mutating `env.x0` or invalidating `env.reset` / rollout JIT caches.
+        # Always pass `x_init=new_x0` dynamically and skip unused perturbed rollout /
+        # default disk writes so cached XLA diffusion kernels can be reused across
+        # seeds and online replans with zero recompilation or disk I/O overhead.
         rew_final, Y0, trajectory_states, timing_info = run_diffusion(
             args=plan_cfg,
             env=self.env,
-            x_init=new_x0 if x0_changed else None,
+            x_init=new_x0,
+            skip_perturbed_rollout=True,
+            save_default_outputs=False,
         )
 
         self.plan_count += 1

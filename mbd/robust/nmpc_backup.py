@@ -86,6 +86,12 @@ class RobustNMPCBackup:
         self.a_max = float(getattr(env, "a_max", 2.0))
         self.omega_max = float(getattr(env, "omega_max", 1.0))
         self.phi_max = float(env.phi_max)
+        self._trac_circumradius = float(
+            np.hypot(0.5 * (self.l1 + self.lf1 + self.lr), 0.5 * self.tractor_width)
+        )
+        self._trail_circumradius = float(
+            np.hypot(0.5 * (self.lf2 + self.lr2), 0.5 * self.trailer_width)
+        )
 
         # Active backup state (RMPS Algorithms 2 & 3)
         self.x_ref: np.ndarray | None = None
@@ -278,13 +284,22 @@ class RobustNMPCBackup:
         )
 
         obs_c, obs_r = self._get_active_obstacles()
-        for cir in obs_c:
-            rad = float(cir[2]) + float(r_margin)
-            center = cir[:2]
-            if self._rect_circle_collide_np(trac_corners, center, rad) or self._rect_circle_collide_np(
-                trail_corners, center, rad
-            ):
-                return True, hitch_viol
+        if obs_c.shape[0] > 0:
+            rads = obs_c[:, 2] + float(r_margin)
+            valid = rads > 0.0
+            dx1 = obs_c[:, 0] - trac_cx
+            dy1 = obs_c[:, 1] - trac_cy
+            dx2 = obs_c[:, 0] - trail_cx
+            dy2 = obs_c[:, 1] - trail_cy
+            near_trac = valid & ((dx1 * dx1 + dy1 * dy1) <= (self._trac_circumradius + rads + 1e-4) ** 2)
+            near_trail = valid & ((dx2 * dx2 + dy2 * dy2) <= (self._trail_circumradius + rads + 1e-4) ** 2)
+            for idx in np.flatnonzero(near_trac | near_trail):
+                rad = float(rads[idx])
+                center = obs_c[idx, :2]
+                if (near_trac[idx] and self._rect_circle_collide_np(trac_corners, center, rad)) or (
+                    near_trail[idx] and self._rect_circle_collide_np(trail_corners, center, rad)
+                ):
+                    return True, hitch_viol
 
         for rect in obs_r:
             rx, ry, rw, rh, rang = [float(v) for v in rect]
@@ -813,11 +828,13 @@ class RobustNMPCBackup:
         return abs(float(x_curr[4])) <= self.v_eps
 
     def reset(self) -> None:
-        """Clear active backup trajectory state."""
+        """Clear active backup trajectory state and per-episode solution cache (preserving compiled Opti bundles)."""
         self.x_ref = None
         self.u_ref = None
         self.t_step = 0
         self.active = False
+        self._solution_cache.clear()
+        self.last_cached_solution = None
 
     def step(self, x_curr: np.ndarray) -> np.ndarray:
         """

@@ -11,6 +11,7 @@ combining:
 
 from __future__ import annotations
 
+from functools import partial
 import time
 from pathlib import Path
 from typing import Any
@@ -68,37 +69,199 @@ def compute_min_obstacle_clearance_np(
     min_d = float("inf")
     ts = np.linspace(0.0, 1.0, 17)[:, None]
 
+    all_edge_pts = []
     for corners in (trac_corners, trail_corners):
-        edge_pts = []
         for i in range(4):
             p1 = corners[i]
             p2 = corners[(i + 1) % 4]
-            edge_pts.append(p1[None, :] * (1.0 - ts) + p2[None, :] * ts)
-        pts = np.vstack(edge_pts)
+            all_edge_pts.append(p1[None, :] * (1.0 - ts) + p2[None, :] * ts)
+    pts = np.vstack(all_edge_pts)  # Shape: (136, 2)
 
-        for c in obs_c:
-            if c[2] <= 1e-6:
-                continue
-            d_c = float(np.min(np.linalg.norm(pts - c[:2][None, :], axis=1) - c[2]))
-            min_d = min(min_d, d_c)
+    if obs_c.ndim == 2 and obs_c.shape[0] > 0:
+        valid_c = obs_c[obs_c[:, 2] > 1e-6]
+        if valid_c.shape[0] > 0:
+            diff_c = pts[:, None, :] - valid_c[None, :, :2]
+            dists_c = np.hypot(diff_c[:, :, 0], diff_c[:, :, 1]) - valid_c[None, :, 2]
+            min_d = min(min_d, float(np.min(dists_c)))
 
-        for r in obs_r:
-            rx, ry, rw, rh, rang = [float(v) for v in r]
-            if rw <= 1e-6 or rh <= 1e-6:
-                continue
-            rel = pts - np.array([[rx, ry]])
-            ca, sa = np.cos(-rang), np.sin(-rang)
-            lx = rel[:, 0] * ca - rel[:, 1] * sa
-            ly = rel[:, 0] * sa + rel[:, 1] * ca
-            dx = np.maximum(np.abs(lx) - 0.5 * rw, 0.0)
-            dy = np.maximum(np.abs(ly) - 0.5 * rh, 0.0)
-            inside = (np.abs(lx) <= 0.5 * rw) & (np.abs(ly) <= 0.5 * rh)
+    if obs_r.ndim == 2 and obs_r.shape[0] > 0:
+        valid_r = obs_r[(obs_r[:, 2] > 1e-6) & (obs_r[:, 3] > 1e-6)]
+        if valid_r.shape[0] > 0:
+            rel = pts[:, None, :] - valid_r[None, :, :2]  # (P, R, 2)
+            ca = np.cos(-valid_r[:, 4])[None, :]
+            sa = np.sin(-valid_r[:, 4])[None, :]
+            lx = rel[:, :, 0] * ca - rel[:, :, 1] * sa
+            ly = rel[:, :, 0] * sa + rel[:, :, 1] * ca
+            hw = 0.5 * valid_r[None, :, 2]
+            hh = 0.5 * valid_r[None, :, 3]
+            dx = np.maximum(np.abs(lx) - hw, 0.0)
+            dy = np.maximum(np.abs(ly) - hh, 0.0)
+            inside = (np.abs(lx) <= hw) & (np.abs(ly) <= hh)
             d_out = np.hypot(dx, dy)
-            d_in = -np.minimum(0.5 * rw - np.abs(lx), 0.5 * rh - np.abs(ly))
+            d_in = -np.minimum(hw - np.abs(lx), hh - np.abs(ly))
             d_signed = np.where(inside, d_in, d_out)
             min_d = min(min_d, float(np.min(d_signed)))
 
     return min_d
+
+
+@partial(jax.jit, static_argnums=(6,))
+def _fast_acc_step_perturbed(
+    q: jax.Array,
+    rng: jax.Array,
+    action: jax.Array,
+    obs_circles: jax.Array,
+    obs_rectangles: jax.Array,
+    dyn_params: tuple[jax.Array, ...],
+    static_cfg: tuple[int, str, bool],
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """
+    Module-level JIT-compiled `AccTractorTrailer2d.step_perturbed` + exact SAT collision
+    and hitch violation check. Takes perturbed geometry & noise scales dynamically so all
+    episodes across all seeds share a single compiled XLA kernel without recompiling.
+    """
+    pert_level, non_gauss_dist, use_pert_geom = static_cfg
+    (
+        dt,
+        l1_p,
+        l2_p,
+        lh_p,
+        l1_nom,
+        l2_nom,
+        lh_nom,
+        lf1,
+        lr,
+        lf2,
+        lr2,
+        trac_w,
+        trail_w,
+        v_max,
+        delta_max,
+        a_max,
+        omega_max,
+        phi_max,
+        ctrl_noise_std,
+        state_dist_scale,
+        non_gauss_df,
+        clip_fac,
+    ) = dyn_params
+
+    def _sample_ng(r_key: jax.Array, shape: tuple[int, ...]) -> jax.Array:
+        if non_gauss_dist == "uniform":
+            return jax.random.uniform(r_key, shape=shape, minval=-1.0, maxval=1.0)
+        if non_gauss_dist == "student_t":
+            return jnp.clip(jax.random.t(r_key, df=non_gauss_df, shape=shape), -clip_fac, clip_fac)
+        if non_gauss_dist == "cauchy":
+            return jnp.clip(jax.random.cauchy(r_key, shape=shape), -clip_fac, clip_fac)
+        if non_gauss_dist == "laplace":
+            return jnp.clip(jax.random.laplace(r_key, shape=shape), -clip_fac, clip_fac)
+        return jnp.zeros(shape, dtype=q.dtype)
+
+    rng, rng_ctrl, rng_state = jax.random.split(rng, 3)
+    action_clipped = jnp.clip(action, -1.0, 1.0)
+    if pert_level == 1:
+        u_noisy_norm = action_clipped + jax.random.normal(rng_ctrl, shape=action_clipped.shape) * ctrl_noise_std
+    elif pert_level == 3:
+        u_noisy_norm = action_clipped + _sample_ng(rng_ctrl, tuple(action_clipped.shape)) * ctrl_noise_std
+    else:
+        u_noisy_norm = action_clipped
+
+    a = u_noisy_norm[0] * a_max
+    omega = u_noisy_norm[1] * omega_max
+    px, py, th1, th2, v, delta = q
+    v_c = jnp.clip(v, -v_max, v_max)
+    d_c = jnp.clip(delta, -delta_max, delta_max)
+    x_dot = jnp.array(
+        [
+            v_c * jnp.cos(th1),
+            v_c * jnp.sin(th1),
+            (v_c / l1_p) * jnp.tan(d_c),
+            (v_c / l2_p) * (jnp.sin(th1 - th2) - (lh_p / l1_p) * jnp.cos(th1 - th2) * jnp.tan(d_c)),
+            a,
+            omega,
+        ],
+        dtype=q.dtype,
+    )
+    if pert_level == 3:
+        raw = _sample_ng(rng_state, (6,))
+        weights = jnp.array([1.0, 1.0, 0.25, 0.25, 0.25, 0.25], dtype=q.dtype)
+        x_dot = x_dot + jnp.where(state_dist_scale > 0.0, raw * state_dist_scale * weights, 0.0)
+    q_final = q + dt * x_dot
+
+    # Exact TractorTrailer2d SAT collision + hitch violation check on q_final[:4]
+    px_f, py_f, th1_f, th2_f = q_final[:4]
+    l1_g = l1_p if use_pert_geom else l1_nom
+    l2_g = l2_p if use_pert_geom else l2_nom
+    lh_g = lh_p if use_pert_geom else lh_nom
+
+    def _rect_corners(cx, cy, hl, hw, ang):
+        loc = jnp.array([[-hl, -hw], [-hl, hw], [hl, hw], [hl, -hw]], dtype=q.dtype)
+        c, s = jnp.cos(ang), jnp.sin(ang)
+        rot = jnp.array([[c, -s], [s, c]], dtype=q.dtype)
+        return (loc @ rot.T) + jnp.array([cx, cy], dtype=q.dtype)
+
+    c1, s1 = jnp.cos(th1_f), jnp.sin(th1_f)
+    trac_c = _rect_corners(
+        px_f + 0.5 * (l1_g + lf1 - lr) * c1,
+        py_f + 0.5 * (l1_g + lf1 - lr) * s1,
+        0.5 * (l1_g + lf1 + lr),
+        0.5 * trac_w,
+        th1_f,
+    )
+    hx_f = px_f - lh_g * c1
+    hy_f = py_f - lh_g * s1
+    c2, s2 = jnp.cos(th2_f), jnp.sin(th2_f)
+    trail_c = _rect_corners(
+        hx_f + (0.5 * (lf2 - lr2) - l2_g) * c2,
+        hy_f + (0.5 * (lf2 - lr2) - l2_g) * s2,
+        0.5 * (lf2 + lr2),
+        0.5 * trail_w,
+        th2_f,
+    )
+
+    def _rect_cir_col(rc, cir):
+        cc, rad = cir[:2], cir[2]
+        edges = jnp.roll(rc, -1, axis=0) - rc
+        to_c = cc[None, :] - rc
+        lsq = jnp.where(jnp.sum(edges**2, axis=1) < 1e-8, 1e-8, jnp.sum(edges**2, axis=1))
+        t_v = jnp.clip(jnp.sum(to_c * edges, axis=1) / lsq, 0.0, 1.0)
+        closest = rc + t_v[:, None] * edges
+        min_d2 = jnp.min(jnp.sum((cc[None, :] - closest) ** 2, axis=1))
+        return (rad > 0.0) & (min_d2 <= rad**2)
+
+    def _rect_rect_col(r1, obs_r):
+        rx, ry, rw, rh, rang = obs_r
+        r2 = _rect_corners(rx, ry, 0.5 * rw, 0.5 * rh, rang)
+
+        def _axes(crn):
+            ed = jnp.roll(crn, -1, axis=0) - crn
+            nrm = jnp.array([[-ed[0, 1], ed[0, 0]], [-ed[1, 1], ed[1, 0]]], dtype=q.dtype)
+            ln = jnp.linalg.norm(nrm, axis=1, keepdims=True)
+            return nrm / jnp.where(ln < 1e-8, 1.0, ln)
+
+        all_ax = jnp.vstack([_axes(r1), _axes(r2)])
+
+        def _sep(ax):
+            p1 = jnp.dot(r1, ax)
+            p2 = jnp.dot(r2, ax)
+            return (jnp.max(p1) < jnp.min(p2)) | (jnp.max(p2) < jnp.min(p1))
+
+        return (rw > 0.0) & (rh > 0.0) & (~jnp.any(jax.vmap(_sep)(all_ax)))
+
+    col_cir = (
+        jnp.any(jax.vmap(lambda c: _rect_cir_col(trac_c, c) | _rect_cir_col(trail_c, c))(obs_circles))
+        if obs_circles.shape[0] > 0
+        else jnp.array(False)
+    )
+    col_rec = (
+        jnp.any(jax.vmap(lambda r: _rect_rect_col(trac_c, r) | _rect_rect_col(trail_c, r))(obs_rectangles))
+        if obs_rectangles.shape[0] > 0
+        else jnp.array(False)
+    )
+    col_k = col_cir | col_rec
+    dth = jnp.arctan2(jnp.sin(th1_f - th2_f), jnp.cos(th1_f - th2_f))
+    hitch_k = jnp.abs(dth) > phi_max
+    return q_final, rng, u_noisy_norm, col_k, hitch_k
 
 
 def _check_goal_reached(
@@ -411,12 +574,46 @@ def run_rmps_episode(
     obs_c_np = np.asarray(env.obs_circles, dtype=np.float64) if hasattr(env, "obs_circles") else np.zeros((0, 3))
     obs_r_np = np.asarray(env.obs_rectangles, dtype=np.float64) if hasattr(env, "obs_rectangles") else np.zeros((0, 5))
 
-    # Initialize JAX perturbed environment state
-    step_perturbed_jit = jax.jit(env.step_perturbed)
-    st = env.reset(jax.random.PRNGKey(rollout_seed)).replace(
-        pipeline_state=jnp.asarray(x0, dtype=jnp.float32),
-        obs=jnp.asarray(x0, dtype=jnp.float32),
-    )
+    # Initialize JAX perturbed environment state (using module-level zero-recompile kernel for AccTractorTrailer2d)
+    use_fast_acc_step = type(env).__name__ == "AccTractorTrailer2d"
+    if use_fast_acc_step:
+        q_curr_jnp = jnp.asarray(x0, dtype=jnp.float32)
+        rng_curr_jnp = jax.random.PRNGKey(rollout_seed)
+        obs_c_jnp = jnp.asarray(obs_c_np, dtype=jnp.float32)
+        obs_r_jnp = jnp.asarray(obs_r_np, dtype=jnp.float32)
+        dyn_params_jnp = (
+            jnp.float32(env.dt),
+            jnp.float32(env.l1_perturbed),
+            jnp.float32(env.l2_perturbed),
+            jnp.float32(env.lh_perturbed),
+            jnp.float32(env.l1),
+            jnp.float32(env.l2),
+            jnp.float32(env.lh),
+            jnp.float32(env.lf1),
+            jnp.float32(env.lr),
+            jnp.float32(env.lf2),
+            jnp.float32(env.lr2),
+            jnp.float32(env.tractor_width),
+            jnp.float32(env.trailer_width),
+            jnp.float32(env.v_max),
+            jnp.float32(env.delta_max),
+            jnp.float32(env.a_max),
+            jnp.float32(env.omega_max),
+            jnp.float32(env.phi_max),
+            jnp.asarray(env.control_noise_std, dtype=jnp.float32),
+            jnp.float32(env.state_disturbance_scale),
+            jnp.float32(env.non_gaussian_df),
+            jnp.float32(env.disturbance_clip_factor),
+        )
+        static_cfg_jnp = (int(pert_level), str(env.non_gaussian_dist), bool(use_pert_geom))
+        step_perturbed_jit = None
+        st = None
+    else:
+        step_perturbed_jit = jax.jit(env.step_perturbed)
+        st = env.reset(jax.random.PRNGKey(rollout_seed)).replace(
+            pipeline_state=jnp.asarray(x0, dtype=jnp.float32),
+            obs=jnp.asarray(x0, dtype=jnp.float32),
+        )
 
     states_log: list[np.ndarray] = [x0.copy()]
     actions_log: list[np.ndarray] = []
@@ -646,19 +843,35 @@ def run_rmps_episode(
         step_t0 = time.perf_counter()
 
         # 1. Execute u_apply in the perturbed environment
-        st = step_perturbed_jit(st, jnp.asarray(u_apply, dtype=jnp.float32))
-        x_real = np.asarray(st.pipeline_state, dtype=np.float64)
-        u_applied_real = np.asarray(st.applied_action, dtype=np.float64)
-
-        col_k = bool(
-            env.check_obstacle_collision(
-                jnp.asarray(x_real[:4], dtype=jnp.float32),
-                env.obs_circles,
-                env.obs_rectangles,
-                use_perturbed=use_pert_geom,
+        if use_fast_acc_step:
+            q_curr_jnp, rng_curr_jnp, u_app_jnp, col_jnp, hitch_jnp = _fast_acc_step_perturbed(
+                q_curr_jnp,
+                rng_curr_jnp,
+                jnp.asarray(u_apply, dtype=jnp.float32),
+                obs_c_jnp,
+                obs_r_jnp,
+                dyn_params_jnp,
+                static_cfg_jnp,
             )
-        )
-        hitch_k = bool(env.check_hitch_violation(jnp.asarray(x_real[:4], dtype=jnp.float32)))
+            x_real = np.asarray(q_curr_jnp, dtype=np.float64)
+            u_applied_real = np.asarray(u_app_jnp, dtype=np.float64)
+            col_k = bool(col_jnp)
+            hitch_k = bool(hitch_jnp)
+        else:
+            assert step_perturbed_jit is not None and st is not None
+            st = step_perturbed_jit(st, jnp.asarray(u_apply, dtype=jnp.float32))
+            x_real = np.asarray(st.pipeline_state, dtype=np.float64)
+            u_applied_real = np.asarray(st.applied_action, dtype=np.float64)
+            col_k = bool(
+                env.check_obstacle_collision(
+                    jnp.asarray(x_real[:4], dtype=jnp.float32),
+                    env.obs_circles,
+                    env.obs_rectangles,
+                    use_perturbed=use_pert_geom,
+                )
+            )
+            hitch_k = bool(env.check_hitch_violation(jnp.asarray(x_real[:4], dtype=jnp.float32)))
+
         clr_k = compute_min_obstacle_clearance_np(
             env, x_real, use_perturbed_geom=use_pert_geom, obs_c=obs_c_np, obs_r=obs_r_np
         )

@@ -1,4 +1,5 @@
 from functools import partial
+import hashlib
 import os
 import jax
 from jax import numpy as jnp
@@ -242,7 +243,109 @@ def dict_to_config_obj(config_dict):
     )
 
 
-def run_diffusion(args=None, env=None, x_init=None):
+def _compute_env_planning_sig(env, args) -> tuple:
+    """
+    Build a structural fingerprint of every environment & schedule parameter read
+    during nominal Safe-MPD diffusion so distinct `env` Python instances with
+    identical geometry, obstacles, goal, reward weights, and tube schedules share
+    the compiled XLA diffusion kernels without recompiling.
+    """
+    obs_c_np = np.asarray(getattr(env, "obs_circles", ()), dtype=np.float64)
+    obs_r_np = np.asarray(getattr(env, "obs_rectangles", ()), dtype=np.float64)
+    obs_digest = hashlib.blake2b(
+        obs_c_np.tobytes() + b"|" + obs_r_np.tobytes(), digest_size=16
+    ).digest()
+    xg_sig = tuple(
+        round(float(v), 6) for v in np.asarray(getattr(env, "xg", ()), dtype=np.float64).reshape(-1)
+    )
+    r_roll_sig = tuple(
+        round(float(v), 6) for v in np.asarray(getattr(env, "_r_margin_rollout", ()), dtype=np.float64).reshape(-1)
+    )
+    b_roll_sig = tuple(
+        round(float(v), 6) for v in np.asarray(getattr(env, "_b_margin_rollout", ()), dtype=np.float64).reshape(-1)
+    )
+    r_ilqr_sig = tuple(
+        round(float(v), 6) for v in np.asarray(getattr(env, "_r_margin_ilqr", ()), dtype=np.float64).reshape(-1)
+    )
+    b_ilqr_sig = tuple(
+        round(float(v), 6) for v in np.asarray(getattr(env, "_b_margin_ilqr", ()), dtype=np.float64).reshape(-1)
+    )
+    needs_instance_id = bool(
+        getattr(args, "enable_demo", False)
+        or getattr(args, "enable_guidance", False)
+        or getattr(args, "enable_projection", False)
+    )
+    return (
+        id(env) if needs_instance_id else 0,
+        type(env).__name__,
+        int(env.observation_size),
+        int(env.action_size),
+        int(getattr(env, "num_trailers", 1)),
+        round(float(env.dt), 6),
+        int(env.H),
+        int(getattr(env, "motion_preference", 0)),
+        round(float(getattr(env, "l1", 0.0)), 6),
+        round(float(getattr(env, "l2", 0.0)), 6),
+        round(float(getattr(env, "lh", 0.0)), 6),
+        round(float(getattr(env, "lf1", 0.0)), 6),
+        round(float(getattr(env, "lr", 0.0)), 6),
+        round(float(getattr(env, "lf2", 0.0)), 6),
+        round(float(getattr(env, "lr2", 0.0)), 6),
+        round(float(getattr(env, "tractor_width", 0.0)), 6),
+        round(float(getattr(env, "trailer_width", 0.0)), 6),
+        round(float(getattr(env, "v_max", 0.0)), 6),
+        round(float(getattr(env, "delta_max", 0.0)), 6),
+        round(float(getattr(env, "a_max", 0.0)), 6),
+        round(float(getattr(env, "omega_max", 0.0)), 6),
+        round(float(getattr(env, "phi_max", 0.0)), 6),
+        xg_sig,
+        obs_digest,
+        bool(getattr(env, "enable_shielded_rollout_collision", True)),
+        bool(getattr(env, "enable_shielded_rollout_hitch", True)),
+        bool(getattr(env, "enable_projection", False)),
+        bool(getattr(env, "enable_guidance", False)),
+        round(float(getattr(env, "collision_penalty", 0.0)), 6),
+        round(float(getattr(env, "hitch_penalty", 0.0)), 6),
+        round(float(getattr(env, "reward_threshold", 0.0)), 6),
+        round(float(getattr(env, "max_w_theta", 0.0)), 6),
+        round(float(getattr(env, "hitch_angle_weight", 0.0)), 6),
+        round(float(getattr(env, "d_thr", 0.0)), 6),
+        round(float(getattr(env, "k_switch", 0.0)), 6),
+        round(float(getattr(env, "steering_weight", 0.0)), 6),
+        round(float(getattr(env, "preference_penalty_weight", 0.0)), 6),
+        round(float(getattr(env, "heading_reward_weight", 0.0)), 6),
+        round(float(getattr(env, "terminal_reward_threshold", 0.0)), 6),
+        round(float(getattr(env, "terminal_reward_weight", 0.0)), 6),
+        round(float(getattr(env, "terminal_heading_weight", 0.0)), 6),
+        round(float(getattr(env, "terminal_velocity_weight", 0.0)), 6),
+        bool(getattr(env, "enable_robust_shielding", False)),
+        bool(getattr(env, "enable_ilqr_backup", False)),
+        int(getattr(env, "ilqr_iters", 4)),
+        bool(getattr(env, "enable_discounted_cone", False)),
+        round(float(getattr(env, "cone_discount_gamma", 0.92)), 6),
+        round(float(getattr(env, "cone_min_scale", 0.0)), 6),
+        round(float(getattr(env, "_r_geom_floor", 0.0)), 6),
+        round(float(getattr(env, "_r_margin_step0", 0.0)), 6),
+        round(float(getattr(env, "_b_margin_step0", 0.0)), 6),
+        r_roll_sig,
+        b_roll_sig,
+        r_ilqr_sig,
+        b_ilqr_sig,
+        int(args.Ndiffuse),
+        int(args.Hsample),
+        int(args.Nsample),
+        round(float(args.beta0), 8),
+        round(float(args.betaT), 8),
+    )
+
+
+def run_diffusion(
+    args=None,
+    env=None,
+    x_init=None,
+    skip_perturbed_rollout: bool = False,
+    save_default_outputs: bool = True,
+):
     """
     Run the diffusion-based planning algorithm.
     
@@ -346,55 +449,59 @@ def run_diffusion(args=None, env=None, x_init=None):
     # import hashlib
     # env_state_str = f"{tuple(env.x0)}_{tuple(env.xg)}"
     # env_state_hash = hashlib.md5(env_state_str.encode()).hexdigest()[:8]
-    # Invalidate module-level JIT cache if environment instance, robust safety schedules, or diffusion schedule changed
-    r_roll_sig = tuple(
-        round(float(v), 6) for v in np.asarray(getattr(env, "_r_margin_rollout", ()), dtype=np.float64).reshape(-1)
-    )
-    b_roll_sig = tuple(
-        round(float(v), 6) for v in np.asarray(getattr(env, "_b_margin_rollout", ()), dtype=np.float64).reshape(-1)
-    )
-    env_sig = (
-        id(env),
-        bool(getattr(env, "enable_robust_shielding", False)),
-        bool(getattr(env, "enable_ilqr_backup", False)),
-        int(getattr(env, "ilqr_iters", 4)),
-        bool(getattr(env, "enable_discounted_cone", False)),
-        round(float(getattr(env, "cone_discount_gamma", 0.92)), 6),
-        round(float(getattr(env, "cone_min_scale", 0.0)), 6),
-        round(float(getattr(env, "terminal_heading_weight", 0.0)), 6),
-        round(float(getattr(env, "terminal_velocity_weight", 0.0)), 6),
-        round(float(getattr(env, "_r_geom_floor", 0.0)), 6),
-        round(float(getattr(env, "_r_margin_step0", 0.0)), 6),
-        round(float(getattr(env, "_b_margin_step0", 0.0)), 6),
-        r_roll_sig,
-        b_roll_sig,
-        int(args.Ndiffuse),
-        round(float(args.beta0), 8),
-        round(float(args.betaT), 8),
-    )
+    # Invalidate module-level JIT cache only when the structural planning signature changes
+    env_sig = _compute_env_planning_sig(env, args)
     if _jit_function_cache.get("_last_env_sig") != env_sig:
         if "_last_env_sig" in _jit_function_cache:
             clear_jit_cache()
         _jit_function_cache["_last_env_sig"] = env_sig
 
     cache_key = f"{type(env).__name__}_env_funcs"
-    
+
     if cache_key in _jit_function_cache:
-        logging.debug(f"Using cached environment JIT functions")
-        step_env_jit, rollout_us_jit, rollout_us_with_terminal_jit = _jit_function_cache[cache_key]
+        logging.debug("Using cached environment JIT functions")
+        (
+            step_env_jit,
+            rollout_us_jit,
+            rollout_us_with_terminal_jit,
+            rollout_nominal_states_jit,
+            state_template,
+        ) = _jit_function_cache[cache_key]
     else:
-        logging.info(f"Creating new environment JIT functions")
+        logging.info("Creating new environment JIT functions")
         step_env_jit = jax.jit(env.step)
         rollout_us_jit = jax.jit(partial(rollout_us, step_env_jit))
         rollout_us_with_terminal_jit = jax.jit(partial(rollout_us_with_terminal, step_env_jit, env))
-        _jit_function_cache[cache_key] = (step_env_jit, rollout_us_jit, rollout_us_with_terminal_jit)
-    
-    # NOTE: a, b = jax.random.split(b) is a standard way to use random. always use a as random variable, not b. 
+
+        @jax.jit
+        def rollout_nominal_states_jit(st0, us_seq):
+            def _nom_body(st, u):
+                st_nxt = step_env_jit(st, u)
+                return st_nxt, st_nxt.pipeline_state
+
+            _, seq = jax.lax.scan(_nom_body, st0, us_seq)
+            return jnp.concatenate([st0.pipeline_state[None, :], seq], axis=0)
+
+        state_template = env.reset(jax.random.PRNGKey(0))
+        _jit_function_cache[cache_key] = (
+            step_env_jit,
+            rollout_us_jit,
+            rollout_us_with_terminal_jit,
+            rollout_nominal_states_jit,
+            state_template,
+        )
+
+    # NOTE: a, b = jax.random.split(b) is a standard way to use random. always use a as random variable, not b.
     rng, rng_reset = jax.random.split(rng)  # NOTE: rng_reset should never be changed.
-    state_init = env.reset(rng_reset)
     if x_init is not None:
-        x_init_arr = jnp.asarray(x_init, dtype=state_init.pipeline_state.dtype)
-        state_init = state_init.replace(pipeline_state=x_init_arr, obs=x_init_arr)
+        x_init_arr = jnp.asarray(x_init, dtype=state_template.pipeline_state.dtype)
+        state_init = state_template.replace(
+            pipeline_state=x_init_arr,
+            obs=x_init_arr,
+            rng=rng_reset,
+        )
+    else:
+        state_init = env.reset(rng_reset)
     jit_setup_time = time.time() - jit_setup_start_time
     
     # Simple cache key for reverse_once function
@@ -447,40 +554,45 @@ def run_diffusion(args=None, env=None, x_init=None):
     alphas_bar = jnp.cumprod(alphas)
     sigmas = jnp.sqrt(1 - alphas_bar)
     
-    # Define the steering reward function that will be used in reverse_once
-    @jax.jit
-    def compute_steering_reward(Y0s):
-        """
-        Compute trajectory-level steering reward for action sequences.
-        Y0s: (Nsample, Hsample, Nu) where Nu=2 (v, delta). In acc_tt2d, it's (a, w), so it's penalizing steering angle rate.
-        Returns: (Nsample,) steering rewards
-        """
-        # Extract steering angles (second action dimension)
-        deltas = Y0s[:, :, 1]  # Shape: (Nsample, Hsample)
-        
-        # Scale to actual steering angles for reward computation
-        deltas_scaled = deltas * env.delta_max
-        
-        # 1. Steering magnitude reward: r_delta = 1.0 - (delta_t / delta_max)^2
-        r_delta = 1.0 - (jnp.abs(deltas) ** 2)  # deltas already normalized to [-1,1]
-        
-        # 2. Steering rate reward: r_deltadot = 1.0 - ((delta_t - delta_{t-1}) / (0.1 * delta_max))^2
-        delta_diffs = jnp.diff(deltas_scaled, axis=1)  # Shape: (Nsample, Hsample-1)
-        delta_rate_threshold = 0.1 * env.delta_max
-        r_deltadot = 1.0 - jnp.clip((jnp.abs(delta_diffs) / delta_rate_threshold) ** 2, 0.0, 1.0)
-        
-        # 3. Combined steering reward: r_steer = 0.5 * (r_delta + r_deltadot)
-        # For r_deltadot, pad with 1.0 at the beginning (no rate reward for first timestep)
-        r_deltadot_padded = jnp.concatenate([
-            jnp.ones((Y0s.shape[0], 1)), r_deltadot
-        ], axis=1)  # Shape: (Nsample, Hsample)
-        
-        r_steer = 0.5 * (r_delta + r_deltadot_padded)
-        
-        # Average over trajectory horizon
-        r_steer_avg = jnp.mean(r_steer, axis=1)  # Shape: (Nsample,)
-        
-        return r_steer_avg
+    steer_cache_key = "compute_steering_reward_function"
+    if steer_cache_key in _jit_function_cache:
+        compute_steering_reward = _jit_function_cache[steer_cache_key]
+    else:
+        @jax.jit
+        def compute_steering_reward(Y0s):
+            """
+            Compute trajectory-level steering reward for action sequences.
+            Y0s: (Nsample, Hsample, Nu) where Nu=2 (v, delta). In acc_tt2d, it's (a, w), so it's penalizing steering angle rate.
+            Returns: (Nsample,) steering rewards
+            """
+            # Extract steering angles (second action dimension)
+            deltas = Y0s[:, :, 1]  # Shape: (Nsample, Hsample)
+
+            # Scale to actual steering angles for reward computation
+            deltas_scaled = deltas * env.delta_max
+
+            # 1. Steering magnitude reward: r_delta = 1.0 - (delta_t / delta_max)^2
+            r_delta = 1.0 - (jnp.abs(deltas) ** 2)  # deltas already normalized to [-1,1]
+
+            # 2. Steering rate reward: r_deltadot = 1.0 - ((delta_t - delta_{t-1}) / (0.1 * delta_max))^2
+            delta_diffs = jnp.diff(deltas_scaled, axis=1)  # Shape: (Nsample, Hsample-1)
+            delta_rate_threshold = 0.1 * env.delta_max
+            r_deltadot = 1.0 - jnp.clip((jnp.abs(delta_diffs) / delta_rate_threshold) ** 2, 0.0, 1.0)
+
+            # 3. Combined steering reward: r_steer = 0.5 * (r_delta + r_deltadot)
+            # For r_deltadot, pad with 1.0 at the beginning (no rate reward for first timestep)
+            r_deltadot_padded = jnp.concatenate([
+                jnp.ones((Y0s.shape[0], 1)), r_deltadot
+            ], axis=1)  # Shape: (Nsample, Hsample)
+
+            r_steer = 0.5 * (r_delta + r_deltadot_padded)
+
+            # Average over trajectory horizon
+            r_steer_avg = jnp.mean(r_steer, axis=1)  # Shape: (Nsample,)
+
+            return r_steer_avg
+
+        _jit_function_cache[steer_cache_key] = compute_steering_reward
 
     # Define the main reverse_once function that will be used for both warmup and actual computation
     # Check if we already have a cached version
@@ -615,29 +727,23 @@ def run_diffusion(args=None, env=None, x_init=None):
         # Cache the function for future use
         _jit_function_cache[reverse_once_cache_key] = reverse_once
     
-    # Warm up reverse_once function that will be used in actual computation
-    # NOTE: always warm up reverse_once to make sure that new state_init is used.
-    logging.debug("  Warming up reverse_once...")
-    warmup_i = args.Ndiffuse - 1  # Valid index for warmup
-    warmup_carry = (warmup_i, rng, YN)
-    
-    # Create config parameters tuple for warmup (order must match function signature)
-    warmup_config_params = (
-        args.motion_preference,
-        args.temp_sample,
-        args.enable_demo,
-        args.Nsample,
-        args.Hsample,
-        Nu,
-        args.enable_robust_shielding,
-        args.enable_ilqr_backup,
-    )
-    
-    logging.debug(f"    warmup_carry shapes: i={warmup_i}, rng.shape={rng.shape}, YN.shape={YN.shape}")
-    logging.debug(f"    Using indices: alphas_bar[{warmup_i}], sigmas[{warmup_i}]")
-    _ = reverse_once(warmup_carry, state_init, warmup_config_params)  # This compiles the function with correct shapes
-    logging.debug("  reverse_once warmup completed")
-        
+    if need_warmup:
+        logging.debug("  Warming up reverse_once...")
+        warmup_i = jnp.int32(args.Ndiffuse - 1)
+        warmup_carry = (warmup_i, rng, YN)
+        warmup_config_params = (
+            args.motion_preference,
+            args.temp_sample,
+            args.enable_demo,
+            args.Nsample,
+            args.Hsample,
+            Nu,
+            args.enable_robust_shielding,
+            args.enable_ilqr_backup,
+        )
+        _ = reverse_once(warmup_carry, state_init, warmup_config_params)
+        logging.debug("  reverse_once warmup completed")
+
     warmup_time = time.time() - warmup_start_time
     if need_warmup:
         logging.debug(f"JIT warmup completed in {warmup_time:.2f} seconds")
@@ -658,18 +764,28 @@ def run_diffusion(args=None, env=None, x_init=None):
 
     # Actual diffusion computation (this is what we want to time)
     logging.debug("Starting diffusion computation...")
-    #print(f"About to use YN.shape={YN.shape}, rng.shape={rng.shape}")
     pure_diffusion_start_time = time.time()
-    
-    # run reverse
+
+    reverse_scan_cache_key = "reverse_scan_function"
+    if reverse_scan_cache_key in _jit_function_cache:
+        reverse_scan_fn = _jit_function_cache[reverse_scan_cache_key]
+    else:
+        @partial(jax.jit, static_argnums=(3, 4))
+        def reverse_scan_fn(YN_in, rng_in, state_init_in, config_params_tuple, record_history: bool):
+            num_iters = int(args.Ndiffuse) - 1
+            init_carry = (jnp.int32(num_iters), rng_in, YN_in)
+
+            def _scan_body(carry, _):
+                next_carry, rew = reverse_once(carry, state_init_in, config_params_tuple)
+                hist = next_carry[2] if record_history else jnp.zeros((), dtype=YN_in.dtype)
+                return next_carry, (hist, rew)
+
+            final_carry, (hist_seq, _) = jax.lax.scan(_scan_body, init_carry, None, length=num_iters)
+            return hist_seq, final_carry[2]
+
+        _jit_function_cache[reverse_scan_cache_key] = reverse_scan_fn
+
     def reverse(YN, rng, state_init):
-        Yi = YN
-        # Pre-allocate Ybars array to avoid dynamic concatenation recompilation
-        # Shape: (Ndiffuse-1, Hsample, Nu) where Ndiffuse-1 is the number of iterations
-        num_iterations = args.Ndiffuse - 1
-        Ybars = jnp.zeros((num_iterations, args.Hsample, Nu))
-        
-        # Create config parameters tuple for reverse_once (order must match function signature)
         config_params = (
             args.motion_preference,
             args.temp_sample,
@@ -680,20 +796,21 @@ def run_diffusion(args=None, env=None, x_init=None):
             args.enable_robust_shielding,
             args.enable_ilqr_backup,
         )
-        
+        need_history = bool(args.save_denoising_animation or save_default_outputs)
+        if not args.verbose and not args.save_denoising_animation:
+            Ybars_out, Yi_final = reverse_scan_fn(YN, rng, state_init, config_params, need_history)
+            return Ybars_out, Yi_final
+
+        Yi = YN
+        num_iterations = args.Ndiffuse - 1
+        Ybars = jnp.zeros((num_iterations, args.Hsample, Nu))
         with tqdm(range(args.Ndiffuse - 1, 0, -1), desc="Diffusing") as pbar:
             for idx, i in enumerate(pbar):
-                carry_once = (i, rng, Yi)
-                # Check if this call triggers recompilation
-                if i == args.Ndiffuse - 1:
-                    #print(f"    First diffusion step: carry shapes i={i}, rng.shape={rng.shape}, Yi.shape={Yi.shape}")
-                    pass
-                (i, rng, Yi), rew = reverse_once(carry_once, state_init, config_params)  # Pass state_init and config_params
-                # Use index assignment instead of append to avoid recompilation
+                carry_once = (jnp.int32(i), rng, Yi)
+                (i, rng, Yi), rew = reverse_once(carry_once, state_init, config_params)
                 Ybars = Ybars.at[idx].set(Yi)
-                # Update the progress bar's suffix to show the current reward
                 pbar.set_postfix({"rew": f"{rew:.2e}"})
-        return Ybars, Yi  # Return both all Ybars and final Yi
+        return Ybars, Yi
 
     rng_exp, rng = jax.random.split(rng)
     Ybars, Y0 = reverse(YN, rng_exp, state_init) # NOTE: YN: all zeros, one trajectory of actions 
@@ -714,57 +831,44 @@ def run_diffusion(args=None, env=None, x_init=None):
     # Compute trajectory states (needed for path extraction)
     #print("Computing trajectory states for post-processing...")
     
-    # Pre-allocate the trajectory array to avoid dynamic concatenation recompilation
-    trajectory_length = Y0.shape[0] + 1  # +1 for initial state
-    xs = jnp.zeros((trajectory_length, state_init.pipeline_state.shape[0]))
-    xs = xs.at[0].set(state_init.pipeline_state)  # Set initial state
-    
     # Set visualization mode for guidance (to get guided states in trajectory)
     if args.enable_guidance and hasattr(env, 'visualization_mode'):
         logging.debug("Computing guided trajectory with visualization_mode=True...")
-        
-        # Use explicit visualization_mode parameter instead of trying to force recompilation
+
         def step_with_guided_mode(state, action):
             return env._step_internal(state, action, True)  # visualization_mode=True
-        
+
         step_env_jit_final_rollout = jax.jit(step_with_guided_mode)
-        
-        # Warm up the guided step function
         dummy_state = state_init
         dummy_action = jnp.zeros(env.action_size)
         _ = step_env_jit_final_rollout(dummy_state, dummy_action)
-        
-        logging.debug("Guided step function with explicit visualization_mode compiled")
+
+        trajectory_length = Y0.shape[0] + 1
+        xs = jnp.zeros((trajectory_length, state_init.pipeline_state.shape[0]))
+        xs = xs.at[0].set(state_init.pipeline_state)
+        state = state_init
+        for t in range(Y0.shape[0]):
+            action = jnp.array(Y0[t])
+            state = step_env_jit_final_rollout(state, action)
+            xs = xs.at[t + 1].set(state.pipeline_state)
+        nominal_trajectory_states = xs
     else:
-        step_env_jit_final_rollout = step_env_jit  # Use original if no visualization_mode
-    
-    state = state_init
-    
-    #print(state.pipeline_state)
-    
-    # Process trajectory states using pre-allocated arrays and guided step function
-    for t in range(Y0.shape[0]):
-        action_raw = Y0[t]
-        # Create a fresh array to avoid JAX type inconsistencies from array slicing
-        action = jnp.array(action_raw)
-        
-        state = step_env_jit_final_rollout(state, action) 
-        # Use index assignment instead of concatenation to avoid recompilation
-        xs = xs.at[t + 1].set(state.pipeline_state)
-    
-    nominal_trajectory_states = xs
+        nominal_trajectory_states = rollout_nominal_states_jit(state_init, Y0)
+
     trajectory_states = nominal_trajectory_states
-    #print("Post-processing trajectory computation completed")
-
-    # Compute perturbed trajectory rollout using planned actions Y0
-    step_perturbed_jit = jax.jit(env.step_perturbed)
-    rollout_perturbed_jit = jax.jit(partial(rollout_perturbed_us, step_perturbed_jit))
-    state_pert_init = state_init.replace(rng=jax.random.PRNGKey(getattr(env, "perturbation_seed", 123)))
-    perturbed_rewards, perturbed_trajectory_states, perturbed_actions = rollout_perturbed_jit(state_pert_init, Y0)
-
     env.nominal_trajectory_states = nominal_trajectory_states
-    env.perturbed_trajectory_states = perturbed_trajectory_states
-    env.perturbed_actions = perturbed_actions
+
+    # Compute perturbed trajectory rollout only when needed (standalone CLI / rendering)
+    if not skip_perturbed_rollout or save_default_outputs or args.render:
+        step_perturbed_jit = jax.jit(env.step_perturbed)
+        rollout_perturbed_jit = jax.jit(partial(rollout_perturbed_us, step_perturbed_jit))
+        state_pert_init = state_init.replace(rng=jax.random.PRNGKey(getattr(env, "perturbation_seed", 123)))
+        perturbed_rewards, perturbed_trajectory_states, perturbed_actions = rollout_perturbed_jit(state_pert_init, Y0)
+        env.perturbed_trajectory_states = perturbed_trajectory_states
+        env.perturbed_actions = perturbed_actions
+    else:
+        perturbed_trajectory_states = nominal_trajectory_states
+        perturbed_actions = Y0
     
     # Trajectory computation completed - no need to reset visualization_mode since we use explicit parameters
     logging.debug("Guided trajectory computation completed")
@@ -836,18 +940,17 @@ def run_diffusion(args=None, env=None, x_init=None):
         'perturbation_info': env.get_perturbation_info() if hasattr(env, 'get_perturbation_info') else {},
     }
 
-    # Always save nominal trajectory and then perturbed trajectory in results/{env_name}
-    path = f"{mbd.__path__[0]}/../results/{args.env_name}"
-    if not os.path.exists(path):
-        os.makedirs(path)
-    jnp.save(f"{path}/mu_0ts.npy", Ybars)
-    jnp.save(f"{path}/final_actions.npy", Y0)
-    jnp.save(f"{path}/perturbed_actions.npy", perturbed_actions)
-    # Save nominal trajectory and then perturbed trajectory
-    jnp.save(f"{path}/nominal_trajectory_states.npy", nominal_trajectory_states)
-    jnp.save(f"{path}/perturbed_trajectory_states.npy", perturbed_trajectory_states)
-    jnp.save(f"{path}/trajectory_states.npy", nominal_trajectory_states)
-    save_env_metadata(env, args, path)
+    if save_default_outputs:
+        path = f"{mbd.__path__[0]}/../results/{args.env_name}"
+        if not os.path.exists(path):
+            os.makedirs(path)
+        jnp.save(f"{path}/mu_0ts.npy", Ybars)
+        jnp.save(f"{path}/final_actions.npy", Y0)
+        jnp.save(f"{path}/perturbed_actions.npy", perturbed_actions)
+        jnp.save(f"{path}/nominal_trajectory_states.npy", nominal_trajectory_states)
+        jnp.save(f"{path}/perturbed_trajectory_states.npy", perturbed_trajectory_states)
+        jnp.save(f"{path}/trajectory_states.npy", nominal_trajectory_states)
+        save_env_metadata(env, args, path)
     
     # Rendering and visualization (optional, not included in timing analysis)
     if args.render:

@@ -1604,21 +1604,25 @@ def main() -> None:
     # 2. Precompute unshielded baseline nominal plans ONCE per seed/pose (shared across all levels & scales)
     baseline_plans: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     if need_baseline:
-        clear_jit_cache()
+        env_b = build_scaled_benchmark_env(
+            level=1,
+            scale=0.0,
+            perturbation_seed=plan_seeds[0],
+            dt=args.dt,
+            H=args.horizon,
+            enable_robust_shielding=False,
+            env_mode=args.env_mode,
+            init_pose=initial_poses[0],
+            terminal_heading_weight=terminal_heading_weight,
+            terminal_velocity_weight=terminal_velocity_weight,
+        )
+        xg_b = np.asarray(env_b.xg, dtype=np.float64)
         for s_idx, p_seed in enumerate(plan_seeds):
             pose = initial_poses[s_idx]
-            env_b = build_scaled_benchmark_env(
-                level=1,
-                scale=0.0,
-                perturbation_seed=p_seed,
-                dt=args.dt,
-                H=args.horizon,
-                enable_robust_shielding=False,
-                env_mode=args.env_mode,
-                init_pose=pose,
-                terminal_heading_weight=terminal_heading_weight,
-                terminal_velocity_weight=terminal_velocity_weight,
-            )
+            if pose is not None:
+                x0_b = np.asarray(pose.x0, dtype=np.float64)
+            else:
+                x0_b = np.asarray(env_b.x0, dtype=np.float64)
             cfg_b = MBDConfig(
                 env_name="acc_tt2d",
                 case=env_case,
@@ -1632,7 +1636,7 @@ def main() -> None:
                 terminal_heading_weight=terminal_heading_weight,
                 terminal_velocity_weight=terminal_velocity_weight,
             )
-            baseline_plans[s_idx] = SafeMPDPlanner(cfg_b, env_b).plan(np.asarray(env_b.x0), np.asarray(env_b.xg))
+            baseline_plans[s_idx] = SafeMPDPlanner(cfg_b, env_b).plan(x0_b, xg_b)
 
     # Cache nominal (scale=0.0, enable_robust_shielding=True) robust plans once across Levels 1-3
     robust_zero_plans: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -1659,6 +1663,9 @@ def main() -> None:
         env_mode=args.env_mode,
         init_pose=initial_poses[0],
     )
+    # Single shared CasADi/IPOPT backup instance across all episodes (nominal model & obstacles
+    # are invariant across seeds; `run_rmps_episode` calls `nmpc_backup.reset()` each episode).
+    shared_nmpc_backup = RobustNMPCBackup(env_ref_for_plot, T_bak=12, v_eps=0.05)
 
     for lv in levels:
         for sc in scales:
@@ -1680,32 +1687,27 @@ def main() -> None:
                     for s_idx in range(n_seeds):
                         tube_plans[s_idx] = robust_zero_plans[s_idx]
                 else:
-                    clear_jit_cache()
+                    env_t = build_scaled_benchmark_env(
+                        level=lv,
+                        scale=sc,
+                        perturbation_seed=plan_seeds[0],
+                        dt=args.dt,
+                        H=args.horizon,
+                        enable_robust_shielding=True,
+                        r_tube=r_tube_arr,
+                        b_hitch=b_hitch_arr,
+                        env_mode=args.env_mode,
+                        init_pose=initial_poses[0],
+                        enable_discounted_cone=enable_discounted_cone,
+                        cone_discount_gamma=cone_gamma,
+                        cone_min_scale=cone_min_scale,
+                        terminal_heading_weight=terminal_heading_weight,
+                        terminal_velocity_weight=terminal_velocity_weight,
+                    )
+                    xg_t = np.asarray(env_t.xg, dtype=np.float64)
                     for s_idx, p_seed in enumerate(plan_seeds):
                         pose = initial_poses[s_idx]
-                        if args.seed_list is not None:
-                            ep_seed = p_seed
-                        elif args.random_seeds:
-                            ep_seed = int(p_seed + 1000 * lv)
-                        else:
-                            ep_seed = 100 + 17 * s_idx + 1000 * lv
-                        env_t = build_scaled_benchmark_env(
-                            level=lv,
-                            scale=sc,
-                            perturbation_seed=ep_seed,
-                            dt=args.dt,
-                            H=args.horizon,
-                            enable_robust_shielding=True,
-                            r_tube=r_tube_arr,
-                            b_hitch=b_hitch_arr,
-                            env_mode=args.env_mode,
-                            init_pose=pose,
-                            enable_discounted_cone=enable_discounted_cone,
-                            cone_discount_gamma=cone_gamma,
-                            cone_min_scale=cone_min_scale,
-                            terminal_heading_weight=terminal_heading_weight,
-                            terminal_velocity_weight=terminal_velocity_weight,
-                        )
+                        x0_t = np.asarray(pose.x0, dtype=np.float64) if pose is not None else np.asarray(env_t.x0, dtype=np.float64)
                         cfg_t = MBDConfig(
                             env_name="acc_tt2d",
                             case=env_case,
@@ -1715,6 +1717,12 @@ def main() -> None:
                             Hsample=args.horizon,
                             Ndiffuse=args.Ndiffuse,
                             dt=args.dt,
+                            perturbation_level=eff_lv,
+                            control_noise_std=p_info["control_noise_std"],
+                            param_uncertainty_std=p_info["param_uncertainty_std"],
+                            non_gaussian_dist=p_info["non_gaussian_dist"],
+                            non_gaussian_df=p_info["non_gaussian_df"],
+                            state_disturbance_scale=p_info["state_disturbance_scale"],
                             enable_robust_shielding=True,
                             tube_obstacle_margin=r_tuple,
                             tube_hitch_margin=b_tuple,
@@ -1724,9 +1732,7 @@ def main() -> None:
                             terminal_heading_weight=terminal_heading_weight,
                             terminal_velocity_weight=terminal_velocity_weight,
                         )
-                        plan_t = SafeMPDPlanner(cfg_t, env_t).plan(
-                            np.asarray(env_t.x0), np.asarray(env_t.xg)
-                        )
+                        plan_t = SafeMPDPlanner(cfg_t, env_t).plan(x0_t, xg_t)
                         tube_plans[s_idx] = plan_t
                         if eff_lv == 0 and max_r_m <= 1e-6 and max_b_deg <= 1e-6:
                             robust_zero_plans[s_idx] = plan_t
@@ -1740,7 +1746,6 @@ def main() -> None:
                 r_arg = r_tube_arr if use_tube else 0.0
                 b_arg = b_hitch_arr if use_tube else 0.0
 
-                clear_jit_cache()
                 ep_results: list[dict[str, Any]] = []
 
                 for s_idx, p_seed in enumerate(plan_seeds):
@@ -1797,7 +1802,7 @@ def main() -> None:
                         terminal_velocity_weight=terminal_velocity_weight,
                     )
                     planner = SafeMPDPlanner(cfg, env)
-                    nmpc_backup = RobustNMPCBackup(env, T_bak=12, v_eps=0.05)
+                    nmpc_backup = shared_nmpc_backup
                     init_p = tube_plans[s_idx] if use_tube else baseline_plans[s_idx]
 
                     ep_save_dir: Path | None = None

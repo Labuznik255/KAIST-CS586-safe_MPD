@@ -400,9 +400,11 @@ def main() -> None:
     baseline_plans: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     tube_plans: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
+    shared_nmpc_backup = RobustNMPCBackup(env_ref_for_plot, T_bak=12, v_eps=0.05, max_iter=40)
+
     if need_baseline:
+        env_b = build_benchmark_env(0, plan_seeds[0], dt=args.dt, H=args.horizon, enable_robust_shielding=False)
         for s_idx, p_seed in enumerate(plan_seeds):
-            env_b = build_benchmark_env(0, p_seed, dt=args.dt, H=args.horizon, enable_robust_shielding=False)
             cfg_b = MBDConfig(
                 env_name="acc_tt2d",
                 case="navigation",
@@ -425,20 +427,19 @@ def main() -> None:
         if need_tube:
             # Always plan tube-based variants with `enable_robust_shielding=True` (even at Level 0,
             # since robust shielded rollout uses accurate `dt` braking & t=0 weight masking).
+            env_t = build_benchmark_env(
+                lv,
+                plan_seeds[0],
+                dt=args.dt,
+                H=args.horizon,
+                enable_robust_shielding=True,
+                r_tube=r_tube_arr,
+                b_hitch=b_hitch_arr,
+                enable_discounted_cone=enable_discounted_cone,
+                cone_discount_gamma=cone_gamma,
+                cone_min_scale=cone_min_scale,
+            )
             for s_idx, p_seed in enumerate(plan_seeds):
-                ep_seed = p_seed if args.seed_list is not None else (100 + 17 * s_idx + 1000 * lv)
-                env_t = build_benchmark_env(
-                    lv,
-                    ep_seed,
-                    dt=args.dt,
-                    H=args.horizon,
-                    enable_robust_shielding=True,
-                    r_tube=r_tube_arr,
-                    b_hitch=b_hitch_arr,
-                    enable_discounted_cone=enable_discounted_cone,
-                    cone_discount_gamma=cone_gamma,
-                    cone_min_scale=cone_min_scale,
-                )
                 cfg_t = MBDConfig(
                     env_name="acc_tt2d",
                     case="navigation",
@@ -447,6 +448,7 @@ def main() -> None:
                     Hsample=args.horizon,
                     Ndiffuse=args.Ndiffuse,
                     dt=args.dt,
+                    perturbation_level=lv,
                     enable_robust_shielding=True,
                     tube_obstacle_margin=r_tuple,
                     tube_hitch_margin=b_tuple,
@@ -465,7 +467,6 @@ def main() -> None:
             r_arg = r_tube_arr if use_tube else 0.0
             b_arg = b_hitch_arr if use_tube else 0.0
 
-            clear_jit_cache()
             ep_results: list[dict[str, Any]] = []
 
             for s_idx, p_seed in enumerate(plan_seeds):
@@ -503,7 +504,7 @@ def main() -> None:
                     cone_min_scale=cone_min_scale,
                 )
                 planner = SafeMPDPlanner(cfg, env)
-                nmpc_backup = RobustNMPCBackup(env, T_bak=12, v_eps=0.05, max_iter=40)
+                nmpc_backup = shared_nmpc_backup
                 init_p = tube_plans[(lv, s_idx)] if use_tube else baseline_plans[s_idx]
 
                 ep_save_dir: Path | None = None
